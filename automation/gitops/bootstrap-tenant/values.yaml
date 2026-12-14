@@ -79,9 +79,9 @@ gitlab:
       sourceRef: v2-main
       policy:
         remediation_owner: platform
-        approval: auto_approve
-        riskClass: LOW
-        riskRationale: Internal regulatory compliance service
+        approval: needs_approval
+        riskClass: HIGH
+        riskRationale: Regulatory compliance — PCI-scoped transaction validation
 
 keycloak:
   url: "" # default https://sso.{deployer.domain}
