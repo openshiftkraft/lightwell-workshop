@@ -20,9 +20,6 @@ rules:
   - apiGroups: ["operator.tekton.dev"]
     resources: ["tektonconfigs"]
     verbs: ["get", "patch"]
-  - apiGroups: ["operator.tekton.dev"]
-    resources: ["tektoninstallersets"]
-    verbs: ["get", "list", "update"]
   - apiGroups: ["operator.openshift.io"]
     resources: ["consoles"]
     verbs: ["get", "patch"]
@@ -94,59 +91,35 @@ spec:
                     "artifacts.pipelinerun.format": "in-toto",
                     "artifacts.pipelinerun.storage": "oci",
                     "artifacts.taskrun.format": "in-toto",
-                    "artifacts.taskrun.storage": "oci"
+                    "artifacts.taskrun.storage": "oci",
+                    "storage.oci.encoding-format": "sigstore-bundle",
+                    "options": {
+                      "deployments": {
+                        "tekton-chains-controller": {
+                          "spec": {
+                            "template": {
+                              "spec": {
+                                "volumes": [{
+                                  "name": "oidc-info",
+                                  "projected": {
+                                    "defaultMode": 420,
+                                    "sources": [{"serviceAccountToken": {
+                                      "audience": "'"${AUDIENCE}"'",
+                                      "expirationSeconds": 600,
+                                      "path": "oidc-token"
+                                    }}]
+                                  }
+                                }]
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
                 }
               }'
               echo "Chains keyless signing configured (TektonConfig CR)"
-
-              echo "Waiting for main Chains InstallerSet..."
-              until CHAIN_IS=$(oc get tektoninstallersets --no-headers 2>/dev/null | grep "^chain-" | grep -v "config\|secret\|custom" | awk '{print $1}') && [[ -n "${CHAIN_IS}" ]]; do
-                sleep 10
-              done
-              echo "Found InstallerSet: ${CHAIN_IS}"
-
-              if [ -n "${CHAIN_IS}" ]; then
-                oc get tektoninstallerset ${CHAIN_IS} -o json | \
-                  python3 -c "
-              import json, sys
-              data = json.load(sys.stdin)
-              for m in data['spec']['manifests']:
-                  if m.get('kind') == 'Deployment':
-                      for v in m['spec']['template']['spec']['volumes']:
-                          if v.get('name') == 'oidc-info':
-                              v['projected']['sources'][0]['serviceAccountToken']['audience'] = '${AUDIENCE}'
-              json.dump(data, sys.stdout)
-              " | oc replace -f - 2>/dev/null
-                echo "Chains InstallerSet audience updated to ${AUDIENCE}"
-                PATCHED=$(oc get tektoninstallerset ${CHAIN_IS} -o json | python3 -c "
-              import json,sys
-              data=json.load(sys.stdin)
-              for m in data.get('spec',{}).get('manifests',[]):
-                  for v in m.get('spec',{}).get('template',{}).get('spec',{}).get('volumes',[]):
-                      for s in v.get('projected',{}).get('sources',[]):
-                          aud=s.get('serviceAccountToken',{}).get('audience','')
-                          if aud: print(aud)
-              " 2>/dev/null || true)
-                [[ "${PATCHED}" != "${AUDIENCE}" ]] && echo "WARNING: audience patch may not have applied — verify InstallerSet manually"
-              fi
-
-              CHAIN_CFG_IS=$(oc get tektoninstallersets --no-headers | grep "^chain-config" | awk '{print $1}')
-              if [ -n "${CHAIN_CFG_IS}" ]; then
-                oc get tektoninstallerset ${CHAIN_CFG_IS} -o json | \
-                  python3 -c "
-              import json, sys
-              data = json.load(sys.stdin)
-              for m in data['spec']['manifests']:
-                  if m.get('kind') == 'ConfigMap' and m['metadata'].get('name') == 'chains-config':
-                      m['data']['artifacts.pipelinerun.format'] = 'in-toto'
-                      m['data']['artifacts.pipelinerun.storage'] = 'oci'
-                      m['data']['artifacts.taskrun.format'] = 'in-toto'
-                      m['data']['artifacts.taskrun.storage'] = 'oci'
-              json.dump(data, sys.stdout)
-              " | oc replace -f - 2>/dev/null
-                echo "Chains InstallerSet attestation format updated"
-              fi
 
               echo "Enabling Pipelines console plugin..."
               oc patch console.operator.openshift.io cluster --type merge \
