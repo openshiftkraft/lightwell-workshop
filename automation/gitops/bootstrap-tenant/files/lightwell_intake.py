@@ -197,6 +197,7 @@ def renovate_job(
     config = {
         "onboarding": False,
         "requireConfig": "optional",
+        "fetchChangeLogs": "off",
         "branchConcurrentLimit": 0,
         "prConcurrentLimit": 0,
         "prHourlyLimit": 0,
