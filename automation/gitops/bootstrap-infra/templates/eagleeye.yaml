@@ -1,0 +1,31 @@
+{{- if .Values.eagleeye.enabled }}
+# EagleEye: the CVE remediation views in the console (plugin, API, operator). Its chart installs
+# what is cluster-wide; the operator finds the tenants (label lightwell.guid) as they come and go.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+{{ include "app-of-apps.metadata" (dict "name" "eagleeye" "namespace" .Values.argocd.namespace "syncWave" "6") }}
+spec:
+  destination:
+    namespace: eagleeye-system
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    repoURL: {{ .Values.eagleeye.repoURL }}
+    targetRevision: {{ .Values.eagleeye.targetRevision | quote }}
+    path: deploy/chart/eagleeye
+    helm:
+      valuesObject:
+        source:
+          repoURL: {{ .Values.eagleeye.repoURL }}
+          ref: {{ .Values.eagleeye.targetRevision | quote }}
+        deployer:
+          domain: {{ .Values.deployer.domain }}
+        operator:
+          interval: {{ .Values.eagleeye.operatorInterval }}
+        openshell:
+          enabled: {{ .Values.eagleeye.openshell }}
+        promotion:
+          enabled: {{ .Values.eagleeye.promotion }}
+        cliImage: {{ .Values.cliImage }}
+{{ include "app-of-apps.syncPolicy" . | indent 2 }}
+{{- end }}

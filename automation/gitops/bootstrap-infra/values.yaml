@@ -200,3 +200,14 @@ rhoai:
   tracing:
     enabled: true
     experimentName: lightwell-agents
+
+# EagleEye (github.com/openshiftkraft/eagleeye): CVE remediation views in the console. Its images
+# are built on the cluster from repoURL at targetRevision (a tag or commit: a new one rebuilds).
+eagleeye:
+  enabled: false
+  repoURL: https://github.com/openshiftkraft/eagleeye.git
+  targetRevision: main
+  operatorInterval: 15s
+  # the agent's sandbox in OpenShell, and QA/PROD by GitOps Promoter (each needs its own setup)
+  openshell: false
+  promotion: false
