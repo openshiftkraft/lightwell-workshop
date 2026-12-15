@@ -42,8 +42,7 @@ spec:
       - {name: work, mountPath: /work}
       - {name: scripts, mountPath: /scripts}
     env:
-      - name: GITLAB_URL
-        valueFrom: {configMapKeyRef: {name: tenant-integration, key: GITLAB_URL}}
+      - {name: GITLAB_URL, value: {{ include "bootstrap-tenant.gitlabHost" . | quote }}}
       - {name: PROJECT, value: "{{ include "bootstrap-tenant.gitlabGroup" . }}/acme-deployment"}
       - {name: GUID, value: {{ $guid | quote }}}
       - {name: DOMAIN, value: {{ .Values.deployer.domain | quote }}}
