@@ -303,6 +303,14 @@ spec:
                 PUSH_URL_AUTH="$(echo "${PUSH_URL}" | sed "s#https://#https://oauth2:${ROOT_TOKEN}@#" | sed "s#http://#http://oauth2:${ROOT_TOKEN}@#")"
                 git remote add gitlab "${PUSH_URL_AUTH}"
                 git -c http.sslVerify=false push -u gitlab "${DEFAULT_BRANCH}" --force
+                # Push the solution branch if the source repo has one (fallback for adapt-plan).
+                if git -c http.sslVerify=false ls-remote --exit-code "${SEED_REPO}" refs/heads/solution >/dev/null 2>&1; then
+                  git -c http.sslVerify=false fetch "${SEED_REPO}" solution
+                  git checkout -B solution FETCH_HEAD
+                  git -c http.sslVerify=false push gitlab solution --force
+                  git checkout "${DEFAULT_BRANCH}"
+                  echo "Pushed solution branch for ${APP_NAME}"
+                fi
                 curl -sk -o /dev/null -H "PRIVATE-TOKEN: ${ROOT_TOKEN}" -H "Content-Type: application/json" \
                   -X POST "${GITLAB_HOST}/api/v4/projects/${PROJECT_ID}/protected_branches" \
                   -d "{\"name\":\"${DEFAULT_BRANCH}\",\"push_access_level\":40,\"merge_access_level\":40}" || true
