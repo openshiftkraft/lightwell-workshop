@@ -8,6 +8,20 @@ what needs GitLab: the Promoter's token, its GitRepository, the first renders an
 {{- $guid := .Values.guid }}
 {{- $ns := printf "build-%s" $guid }}
 {{- $conforma := .Values.apps.promotion.conforma }}
+{{- $console := include "bootstrap-tenant.consoleUrl" . }}
+{{- if $conforma.enabled }}
+# the policy Conforma applies to PROD's images (linked from each verdict)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: conforma-policy
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+data:
+  policy.yaml: {{ $conforma.policy | quote }}
+---
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -33,6 +47,7 @@ spec:
     - {name: dry-sha, type: string, default: "", description: "commit of acme-deployment's main (empty: its head)"}
     - {name: apps, type: string, default: "", description: "apps to render, space separated (empty: from the commit's title, else all)"}
     - {name: target, type: string, default: "next", description: "next: environment/<app>/<env>-next, proposed by GitOps Promoter; live: environment/<app>/<env> itself (first setup)"}
+    - {name: run, type: string, default: "", description: "the PipelineRun (its logs are where Conforma's verdicts are explained)"}
   volumes:
     - {name: work, emptyDir: {}}
     - {name: scripts, configMap: {name: hydrate-deployment-scripts}}
@@ -75,8 +90,11 @@ spec:
     - name: conforma
       env:
         - {name: NAMESPACE, value: {{ $ns }}}
-        - {name: RUN_URL, value: "{{ include "bootstrap-tenant.consoleUrl" . }}/k8s/ns/{{ $ns }}/tekton.dev~v1~PipelineRun/$(context.pipelineRun.name)"}
-        - {name: POLICY, value: {{ $conforma.policy | quote }}}
+        - {name: CONSOLE_URL, value: {{ $console | quote }}}
+        - {name: RUN_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/tekton.dev~v1~PipelineRun/$(params.run)/logs"}
+        - {name: POLICY_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/configmaps/conforma-policy"}
+        - name: POLICY
+          valueFrom: {configMapKeyRef: {name: conforma-policy, key: policy.yaml}}
         - {name: CERT_IDENTITY, value: {{ $conforma.certificateIdentity | quote }}}
         - {name: CERT_ISSUER, value: {{ $conforma.certificateOidcIssuer | quote }}}
         - {name: RHTAS_NAMESPACE, value: {{ $conforma.rhtasNamespace | quote }}}
@@ -104,6 +122,7 @@ spec:
         - {name: dry-sha, value: $(params.dry-sha)}
         - {name: apps, value: $(params.apps)}
         - {name: target, value: $(params.target)}
+        - {name: run, value: $(context.pipelineRun.name)}
 {{- if $conforma.enabled }}
 ---
 # the pipeline service account writes Conforma's verdicts (CommitStatus, key conforma)

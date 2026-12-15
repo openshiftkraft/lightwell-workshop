@@ -4,7 +4,11 @@
 # run: signed by Tekton Chains through the cluster's Trusted Artifact Signer (keyless), with its
 # attestation. The verdict is a CommitStatus with key conforma on the proposal's commit:
 # GitOps Promoter keeps PROD's promotion waiting until it is success.
-# Environment: NAMESPACE, RUN_URL, POLICY, CERT_IDENTITY, CERT_ISSUER, RHTAS_NAMESPACE.
+# Each verdict links to this run (its url), and, for EagleEye (annotation eagleeye.io/links), to the
+# build that made the image (the push PipelineRun of the commit the image is tagged with) and to the
+# policy applied (ConfigMap conforma-policy).
+# Environment: NAMESPACE, CONSOLE_URL, RUN_URL, POLICY, POLICY_URL, CERT_IDENTITY, CERT_ISSUER,
+# RHTAS_NAMESPACE.
 set -euo pipefail
 cd /work
 target=$(jq -r .target proposals.json)
@@ -23,8 +27,19 @@ curl -sfS "http://tuf.$rhtas/root.json" -o /work/tuf-root.json
 /work/ec sigstore initialize --mirror "http://tuf.$rhtas" --root /work/tuf-root.json >/dev/null
 printf '%s' "$POLICY" > /work/policy.yaml
 
-# status <app> <sha> <phase> <description>
+# the push build of the commit an image is tagged with, in the console (empty when not found)
+build_url() {
+  local tag=${1##*:} run
+  run=$(oc get pipelineruns -n "$NAMESPACE" -o name \
+    -l "pipelinesascode.tekton.dev/sha=$tag,pipelinesascode.tekton.dev/event-type=push" 2>/dev/null | head -1)
+  [ -n "$run" ] && echo "$CONSOLE_URL/k8s/ns/$NAMESPACE/tekton.dev~v1~PipelineRun/${run#*/}"
+  return 0
+}
+
+# status <app> <sha> <phase> <description> [build url]
 status() {
+  local links="Policy: $POLICY_URL"
+  [ -n "${5:-}" ] && links="Build: $5; $links"
   oc apply -f - >/dev/null <<EOF
 apiVersion: promoter.argoproj.io/v1alpha1
 kind: CommitStatus
@@ -34,6 +49,8 @@ metadata:
   labels:
     promoter.argoproj.io/commit-status: conforma
     lightwell/app: $1
+  annotations:
+    eagleeye.io/links: "$links"
 spec:
   gitRepositoryRef: {name: acme-deployment}
   name: conforma
@@ -47,15 +64,16 @@ EOF
 failed=0
 while read -r p; do
   app=$(jq -r .app <<<"$p"); sha=$(jq -r .sha <<<"$p"); image=$(jq -r .image <<<"$p")
-  status "$app" "$sha" pending "Conforma: checking $app's image"
+  build=$(build_url "$image")
+  status "$app" "$sha" pending "Conforma: checking $app's image" "$build"
   echo "== $app: $image"
   if /work/ec validate image --image "$image" --policy /work/policy.yaml \
       --certificate-identity "$CERT_IDENTITY" --certificate-oidc-issuer "$CERT_ISSUER" \
       --rekor-url "http://rekor-server.$rhtas" \
       --output text; then
-    status "$app" "$sha" success "Conforma: signed by Tekton Chains, attestation verified"
+    status "$app" "$sha" success "Conforma: signed by Tekton Chains, attestation verified" "$build"
   else
-    status "$app" "$sha" failure "Conforma: $app's image fails the policy (see the run)"
+    status "$app" "$sha" failure "Conforma: $app's image fails the policy (see the run)" "$build"
     failed=1
   fi
 done <<<"$proposals"
