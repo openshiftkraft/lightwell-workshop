@@ -58,6 +58,7 @@ spec:
     helm:
       valuesObject:
         namespace: {{ .Values.openshell.namespace }}
+        gatewayService: openshell-gateway
         gatewayVersion: {{ .Values.openshell.gateway.version | quote }}
         deployer:
           domain: {{ .Values.deployer.domain }}

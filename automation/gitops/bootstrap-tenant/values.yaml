@@ -247,6 +247,8 @@ sdlc:
     runtime: openshell
     openshell:
       namespace: openshell
+      # the gateway's Service (bootstrap-infra names it after its Application, openshell-gateway)
+      service: openshell-gateway
       # the gateway's version (its CLI image openshell-cli:<version> is built in the namespace above)
       version: 0.1.9
       # enforce: denied traffic is blocked; audit: only logged

@@ -119,7 +119,7 @@ spec:
             - {name: ISSUER, value: {{ include "openshell.issuer" . | quote }}}
             - {name: CONSOLE_URL, value: "https://openshell.{{ .Values.deployer.domain }}"}
             - {name: CONSOLE_REDIRECT, value: "https://openshell.{{ .Values.deployer.domain }}/oauth2/callback"}
-            - {name: GATEWAY_URL, value: "https://openshell.{{ .Values.namespace }}.svc.cluster.local:8080"}
+            - {name: GATEWAY_URL, value: "https://{{ .Values.gatewayService }}.{{ .Values.namespace }}.svc.cluster.local:8080"}
             - {name: CLI_IMAGE, value: {{ include "openshell.cliImage" . | quote }}}
             - {name: EAGLEEYE_NS, value: {{ if .Values.eagleeye.enabled }}{{ .Values.eagleeye.namespace | quote }}{{ else }}""{{ end }}}
           command:

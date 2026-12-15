@@ -1,6 +1,8 @@
 # OpenShell around its gateway and dashboard (their own Applications, bootstrap-infra openshell.yaml):
 # the CLI image the tenants' adapt-plan runs, the shared Keycloak identities, and EagleEye's access.
 namespace: openshell
+# the gateway's Service (named after its Application in bootstrap-infra openshell.yaml)
+gatewayService: openshell-gateway
 # the gateway's version: the CLI image is built at the same version
 gatewayVersion: 0.1.9
 deployer:

@@ -442,7 +442,7 @@ spec:
             - {name: KC_REALM, value: {{ .Values.keycloak.realm | quote }}}
             - {name: KC_NAMESPACE, value: {{ .Values.keycloakNamespace | default "keycloak" | quote }}}
             - {name: ISSUER, value: "{{ include "bootstrap-tenant.keycloakUrl" . }}/realms/{{ .Values.keycloak.realm }}"}
-            - {name: GATEWAY_URL, value: "https://openshell.{{ $os.namespace }}.svc.cluster.local:8080"}
+            - {name: GATEWAY_URL, value: "https://{{ $os.service | default "openshell-gateway" }}.{{ $os.namespace }}.svc.cluster.local:8080"}
             - {name: CONSOLE_URL, value: "https://openshell.{{ .Values.deployer.domain }}"}
           command:
             - /bin/bash
@@ -491,5 +491,5 @@ spec:
             - {name: SDLC_NS, value: {{ include "bootstrap-tenant.sdlcNamespace" . | quote }}}
             - {name: LLM_SECRET, value: {{ include "bootstrap-tenant.opencodeLlmSecretName" . | quote }}}
             - {name: ISSUER, value: "{{ include "bootstrap-tenant.keycloakUrl" . }}/realms/{{ .Values.keycloak.realm }}"}
-            - {name: GATEWAY_URL, value: "https://openshell.{{ $os.namespace }}.svc.cluster.local:8080"}
+            - {name: GATEWAY_URL, value: "https://{{ $os.service | default "openshell-gateway" }}.{{ $os.namespace }}.svc.cluster.local:8080"}
 {{- end }}
