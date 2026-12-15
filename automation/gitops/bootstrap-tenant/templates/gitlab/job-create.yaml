@@ -333,6 +333,9 @@ spec:
               seed_app "acme-deployment" "{{ .Values.apps.repoURL }}" "{{ .Values.apps.sourceRef | default "main" }}" '' "public" "false"
               {{- end }}
 
+              echo "Seeding Lightwell remediation seed repo..."
+              seed_app "rhlw-seed" "{{ .Values.rhlwSeed.repoURL }}" "{{ .Values.rhlwSeed.sourceRef | default "main" }}" '' "public" "false"
+
               # Issue Note Hook → adapt-plan apply|tweak (/approve-plan, /tweak-plan).
               ADAPT_NOTE_URL="{{ include "bootstrap-tenant.adaptPlanNoteWebhookUrl" . }}"
               ensure_adapt_note_webhook() {

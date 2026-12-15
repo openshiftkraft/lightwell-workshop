@@ -276,6 +276,11 @@ sdlc:
     lightwell:
       url: https://packages.redhat.com/lightwell/java/remediated/
 
+# Lightwell remediation seed data (fixtures, signatures, provenance data)
+rhlwSeed:
+  repoURL: https://github.com/redhat-ads-tech/lb1815-lw-seed.git
+  sourceRef: main
+
 # Acme sample app deployment (Argo CD app-of-apps → user-{guid}-app namespace)
 apps:
   enabled: true
