@@ -307,7 +307,7 @@ apps:
   # by a person merging the promotion merge request when the app's policy.approval is
   # needs_approval. Each app runs as <app>-qa and <app>-prod in user-<guid>-app.
   promotion:
-    enabled: false
+    enabled: true
     # Conforma gate on PROD: the image PROD would run must be signed by Tekton Chains (keyless,
     # through the cluster's Trusted Artifact Signer) and carry its attestation, or the promotion
     # waits. Checked by `ec validate image` when PROD's proposal is rendered.

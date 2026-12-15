@@ -204,7 +204,7 @@ rhoai:
 # GitOps Promoter (OpenShift GitOps 1.22+) on the default Argo CD instance. Needed by the tenants'
 # QA then PROD per app (bootstrap-tenant apps.promotion.enabled).
 gitopsPromoter:
-  enabled: false
+  enabled: true
   requeueDuration: 30s
 
 # OpenShell (NVIDIA): sandboxes for the tenants' remediation agent, with a policy, an audit trail and
@@ -226,7 +226,7 @@ openshell:
 # EagleEye (github.com/openshiftkraft/eagleeye): CVE remediation views in the console. Its images
 # are built on the cluster from repoURL at targetRevision (a tag or commit: a new one rebuilds).
 eagleeye:
-  enabled: false
+  enabled: true
   repoURL: https://github.com/openshiftkraft/eagleeye.git
   targetRevision: main
   operatorInterval: 15s
