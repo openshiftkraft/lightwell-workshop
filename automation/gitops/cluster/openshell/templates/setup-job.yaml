@@ -167,12 +167,18 @@ spec:
                 sleep 10
               done
               [ -n "$ca" ] || { echo "no gateway CA yet (Secret openshell-client-tls)" >&2; exit 1; }
-              for _ in $(seq 1 60); do oc get ns "$EAGLEEYE_NS" >/dev/null 2>&1 && break; sleep 10; done
-              jq -n --arg ns "$EAGLEEYE_NS" --arg url "$GATEWAY_URL" --arg console "$CONSOLE_URL" \
+              engine=$(jq -n --arg ns "$EAGLEEYE_NS" --arg url "$GATEWAY_URL" --arg console "$CONSOLE_URL" \
                 --arg issuer "$ISSUER" --arg cli "$CLI_IMAGE" --arg ca "$ca" --argjson ids "$IDS" '{
                 apiVersion: "v1", kind: "Secret", metadata: {name: "eagleeye-engine-openshell", namespace: $ns},
                 stringData: {type: "openshell", url: $url, consoleUrl: $console, issuer: $issuer,
                   clientId: "openshell-eagleeye", clientSecret: $ids.eagleeye, subject: $ids.subjects.eagleeye,
-                  cliImage: $cli, caCert: $ca}}' | oc apply -f - >/dev/null
+                  cliImage: $cli, caCert: $ca}}')
               unset IDS
+              # EagleEye's namespace may come later (its own Application): retried until it is there
+              for _ in $(seq 1 60); do
+                printf '%s' "$engine" | oc apply -f - >/dev/null 2>&1 && break
+                sleep 10
+              done
+              printf '%s' "$engine" | oc apply -f - >/dev/null
+              unset engine
               echo "done"
