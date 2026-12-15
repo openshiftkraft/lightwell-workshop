@@ -9,7 +9,7 @@ promotion-setup, templates/apps/promotion-setup-job.yaml). Idempotent: every ste
 3. the environment branches, first rendered by hydrate-deployment: environment/<app>/<env>, then
    their -next proposals (the same render: nothing to promote)
 4. acme-apps-<guid>, which deployed every app before, is retired without deleting what it deployed
-   (the PROD Applications take those resources over: same names)
+   (the PROD Applications, next wave, take those resources over: same names)
 5. push webhooks on acme-deployment: hydration (main only), GitOps Promoter, Argo CD
 
 Environment: GUID, NAMESPACE (build-<guid>), GITLAB_URL, GITLAB_NAMESPACE (its Secret

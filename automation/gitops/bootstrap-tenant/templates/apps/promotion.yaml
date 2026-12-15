@@ -4,6 +4,7 @@ QA then PROD for each app (gitlab.appSeeds), promoted by GitOps Promoter. The hy
 (hydration.yaml) renders acme-deployment's main into environment/<app>/<env>-next; the Promoter
 merges it into environment/<app>/<env> (QA by itself, PROD by itself or by a person, from the
 app's policy.approval) and Argo CD deploys each environment branch into user-<guid>-app.
+Wave 4: after promotion-setup (wave 3), which makes the Promoter's GitLab access and the branches.
 */ -}}
 {{- $guid := .Values.guid }}
 {{- $repo := printf "%s/%s/acme-deployment.git" (include "bootstrap-tenant.gitlabHost" .) (include "bootstrap-tenant.gitlabGroup" .) }}
@@ -19,7 +20,7 @@ metadata:
   name: {{ $app }}
   namespace: build-{{ $guid }}
   annotations:
-    argocd.argoproj.io/sync-wave: "3"
+    argocd.argoproj.io/sync-wave: "4"
 spec:
   gitRepositoryRef: {name: acme-deployment}
   # an environment is promoted from once it runs healthy
@@ -46,7 +47,7 @@ metadata:
   name: {{ $app }}
   namespace: build-{{ $guid }}
   annotations:
-    argocd.argoproj.io/sync-wave: "3"
+    argocd.argoproj.io/sync-wave: "4"
 spec:
   key: argocd-health
   promotionStrategyRef: {name: {{ $app }}}
@@ -63,7 +64,7 @@ metadata:
   name: {{ $app }}-{{ $env }}-{{ $guid }}
   namespace: openshift-gitops
   annotations:
-    argocd.argoproj.io/sync-wave: "3"
+    argocd.argoproj.io/sync-wave: "4"
   labels:
     promoter.argoproj.io/promotion-strategy: {{ $app }}-{{ $guid }}
     lightwell.guid: {{ $guid | quote }}

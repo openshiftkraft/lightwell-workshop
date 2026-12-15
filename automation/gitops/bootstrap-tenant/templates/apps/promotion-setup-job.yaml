@@ -2,7 +2,8 @@
 {{- /*
 What QA and PROD by GitOps Promoter need from GitLab or a first run (files/promotion/setup.py):
 the chart's environments, the Promoter's token and GitRepository, the first renders, the retired
-acme-apps-<guid>, the webhooks. After everything else (wave 6); idempotent.
+acme-apps-<guid>, the webhooks. Wave 3: after the hydration Pipeline (wave 2), before the
+PromotionStrategies and Applications (wave 4), which need what it makes; idempotent.
 */ -}}
 {{- $guid := .Values.guid }}
 {{- $ns := printf "build-%s" $guid }}
@@ -13,7 +14,7 @@ metadata:
   name: promotion-setup
   namespace: {{ $jobs }}
   annotations:
-    argocd.argoproj.io/sync-wave: "5"
+    argocd.argoproj.io/sync-wave: "2"
 data:
   setup.py: |
 {{ .Files.Get "files/promotion/setup.py" | indent 4 }}
@@ -82,7 +83,7 @@ metadata:
   name: promotion-setup
   namespace: {{ $jobs }}
   annotations:
-    argocd.argoproj.io/sync-wave: "6"
+    argocd.argoproj.io/sync-wave: "3"
     # a Job is immutable: Argo deletes and recreates it (as create-gitlab-tenant)
     argocd.argoproj.io/sync-options: Force=true,Replace=true
 spec:
