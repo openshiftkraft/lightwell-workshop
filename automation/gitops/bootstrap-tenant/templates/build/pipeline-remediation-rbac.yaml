@@ -9,7 +9,15 @@ metadata:
 rules:
   - apiGroups: ["argoproj.io"]
     resources: ["applications"]
+    {{- if and .Values.apps.enabled .Values.apps.promotion.enabled }}
+    # each app's PROD Application (apps.promotion)
+    resourceNames:
+      {{- range .Values.gitlab.appSeeds }}
+      - {{ .name }}-prod-{{ $.Values.guid }}
+      {{- end }}
+    {{- else }}
     resourceNames: ["acme-apps-{{ .Values.guid }}"]
+    {{- end }}
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

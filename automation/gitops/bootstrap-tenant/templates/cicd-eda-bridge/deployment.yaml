@@ -47,6 +47,15 @@ spec:
               value: {{ .Values.argocd.namespace | default "openshift-gitops" | quote }}
             - name: ACME_APP_NAME
               value: acme-apps-{{ .Values.guid }}
+            {{- if and .Values.apps.enabled .Values.apps.promotion.enabled }}
+            # each app's PROD Application and the app it deploys (apps.promotion)
+            {{- $pairs := list }}
+            {{- range .Values.gitlab.appSeeds }}
+            {{- $pairs = append $pairs (printf "%s-prod-%s=%s/%s" .name $.Values.guid (include "bootstrap-tenant.gitlabGroup" $) .name) }}
+            {{- end }}
+            - name: ACME_APPS
+              value: {{ join "," $pairs | quote }}
+            {{- end }}
             - name: APP_PATHS
               value: {{ join "," $appPaths | quote }}
             - name: AO_APP_PATHS

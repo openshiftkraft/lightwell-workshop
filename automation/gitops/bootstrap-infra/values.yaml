@@ -201,6 +201,12 @@ rhoai:
     enabled: true
     experimentName: lightwell-agents
 
+# GitOps Promoter (OpenShift GitOps 1.22+) on the default Argo CD instance. Needed by the tenants'
+# QA then PROD per app (bootstrap-tenant apps.promotion.enabled).
+gitopsPromoter:
+  enabled: false
+  requeueDuration: 30s
+
 # EagleEye (github.com/openshiftkraft/eagleeye): CVE remediation views in the console. Its images
 # are built on the cluster from repoURL at targetRevision (a tag or commit: a new one rebuilds).
 eagleeye:

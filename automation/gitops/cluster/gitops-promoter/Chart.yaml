@@ -1,0 +1,5 @@
+apiVersion: v2
+name: gitops-promoter
+description: GitOps Promoter on the default Argo CD instance (QA then PROD per app in the tenants)
+type: application
+version: 0.1.0

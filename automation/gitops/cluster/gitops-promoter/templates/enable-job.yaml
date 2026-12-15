@@ -1,0 +1,80 @@
+# Turns the Promoter on (its controller, webhook receiver and Argo CD UI extension) and sets how
+# often it reconciles. A Job: the ArgoCD instance and the Promoter's configuration belong to the
+# GitOps operator, they are patched, not owned.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gitops-promoter-enable
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gitops-promoter-enable
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [argocds]
+    resourceNames: [{{ .Values.argocd.instance }}]
+    verbs: [get, patch]
+  - apiGroups: [promoter.argoproj.io]
+    resources: [controllerconfigurations]
+    verbs: [get, list, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gitops-promoter-enable
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: gitops-promoter-enable}
+subjects:
+  - {kind: ServiceAccount, name: gitops-promoter-enable, namespace: {{ .Values.argocd.namespace }}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gitops-promoter-enable
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      serviceAccountName: gitops-promoter-enable
+      restartPolicy: OnFailure
+      containers:
+        - name: enable
+          image: {{ .Values.cliImage }}
+          env:
+            - {name: NS, value: {{ .Values.argocd.namespace | quote }}}
+            - {name: INSTANCE, value: {{ .Values.argocd.instance | quote }}}
+            - {name: REQUEUE, value: {{ .Values.requeueDuration | quote }}}
+            - name: CONTROLLER
+              value: {{ .Values.argocd.controllerResources | toJson | quote }}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              oc patch argocd "$INSTANCE" -n "$NS" --type merge -p "
+                {\"spec\": {\"promoter\": {\"enabled\": true, \"argoCDUIExtensionEnabled\": true, \"webhook\": {\"enabled\": true}},
+                           \"controller\": {\"resources\": $CONTROLLER}}}"
+              echo "promoter enabled on argocd/$INSTANCE"
+              # the operator makes the Promoter's configuration once the Promoter runs
+              for _ in $(seq 1 60); do
+                oc get controllerconfiguration promoter-controller-configuration -n "$NS" >/dev/null 2>&1 && break
+                sleep 10
+              done
+              q="{\"workQueue\": {\"requeueDuration\": \"$REQUEUE\"}}"
+              oc patch controllerconfiguration promoter-controller-configuration -n "$NS" --type merge -p "
+                {\"spec\": {\"promotionStrategy\": $q, \"changeTransferPolicy\": $q, \"commitStatus\": $q,
+                           \"argocdCommitStatus\": $q, \"timedCommitStatus\": $q}}"
+              echo "reconciles every $REQUEUE"

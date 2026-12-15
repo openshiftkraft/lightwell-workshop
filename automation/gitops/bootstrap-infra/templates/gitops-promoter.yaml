@@ -1,0 +1,25 @@
+{{- if .Values.gitopsPromoter.enabled }}
+# GitOps Promoter on the default Argo CD instance: the tenants' apps go from QA to PROD
+# (bootstrap-tenant, apps.promotion.enabled)
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+{{ include "app-of-apps.metadata" (dict "name" "gitops-promoter" "namespace" .Values.argocd.namespace "syncWave" "2") }}
+spec:
+  destination:
+    namespace: {{ .Values.argocd.namespace }}
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    path: automation/gitops/cluster/gitops-promoter
+    repoURL: {{ .Values.gitops.repoURL }}
+    targetRevision: {{ .Values.gitops.targetRevision }}
+    helm:
+      valuesObject:
+        argocd:
+          namespace: {{ .Values.argocd.namespace }}
+        requeueDuration: {{ .Values.gitopsPromoter.requeueDuration | quote }}
+        deployer:
+          domain: {{ .Values.deployer.domain }}
+        cliImage: {{ .Values.cliImage }}
+{{ include "app-of-apps.syncPolicy" . | indent 2 }}
+{{- end }}

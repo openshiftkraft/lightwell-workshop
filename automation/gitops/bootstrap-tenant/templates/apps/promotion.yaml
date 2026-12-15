@@ -1,0 +1,87 @@
+{{- if and .Values.apps.enabled .Values.apps.promotion.enabled }}
+{{- /*
+QA then PROD for each app (gitlab.appSeeds), promoted by GitOps Promoter. The hydration Pipeline
+(hydration.yaml) renders acme-deployment's main into environment/<app>/<env>-next; the Promoter
+merges it into environment/<app>/<env> (QA by itself, PROD by itself or by a person, from the
+app's policy.approval) and Argo CD deploys each environment branch into user-<guid>-app.
+*/ -}}
+{{- $guid := .Values.guid }}
+{{- $repo := printf "%s/%s/acme-deployment.git" (include "bootstrap-tenant.gitlabHost" .) (include "bootstrap-tenant.gitlabGroup" .) }}
+{{- $argocd := include "bootstrap-tenant.argoCdUrl" . }}
+{{- $conforma := .Values.apps.promotion.conforma.enabled }}
+{{- range .Values.gitlab.appSeeds }}
+{{- $app := .name }}
+{{- $manual := eq ((.policy | default dict).approval | default "") "needs_approval" }}
+---
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: PromotionStrategy
+metadata:
+  name: {{ $app }}
+  namespace: build-{{ $guid }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  gitRepositoryRef: {name: acme-deployment}
+  # an environment is promoted from once it runs healthy
+  activeCommitStatuses:
+    - key: argocd-health
+  pullRequest:
+    labels:
+      expression: "['promotion']"
+  environments:
+    - branch: environment/{{ $app }}/qa
+      autoMerge: true
+    - branch: environment/{{ $app }}/prod
+      # needs_approval: a person merges PROD's promotion merge request
+      autoMerge: {{ not $manual }}
+      {{- if $conforma }}
+      # the image PROD would run passes Conforma (hydration.yaml, task conforma)
+      proposedCommitStatuses:
+        - key: conforma
+      {{- end }}
+---
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: ArgoCDCommitStatus
+metadata:
+  name: {{ $app }}
+  namespace: build-{{ $guid }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  key: argocd-health
+  promotionStrategyRef: {name: {{ $app }}}
+  applicationSelector:
+    matchLabels:
+      promoter.argoproj.io/promotion-strategy: {{ $app }}-{{ $guid }}
+  url:
+    template: {{ $argocd }}/applications?labels=promoter.argoproj.io%2Fpromotion-strategy%3D{{ $app }}-{{ $guid }}
+{{- range $env := list "qa" "prod" }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ $app }}-{{ $env }}-{{ $guid }}
+  namespace: openshift-gitops
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+  labels:
+    promoter.argoproj.io/promotion-strategy: {{ $app }}-{{ $guid }}
+    lightwell.guid: {{ $guid | quote }}
+spec:
+  project: acme-{{ $guid }}
+  source:
+    repoURL: {{ $repo }}
+    targetRevision: environment/{{ $app }}/{{ $env }}
+    path: manifests
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ $.Values.username }}-app
+  syncPolicy:
+    automated:
+      selfHeal: true
+      prune: true
+    syncOptions:
+      - CreateNamespace=false
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,114 @@
+{{- if and .Values.apps.enabled .Values.apps.promotion.enabled }}
+{{- /*
+What QA and PROD by GitOps Promoter need from GitLab or a first run (files/promotion/setup.py):
+the chart's environments, the Promoter's token and GitRepository, the first renders, the retired
+acme-apps-<guid>, the webhooks. After everything else (wave 6); idempotent.
+*/ -}}
+{{- $guid := .Values.guid }}
+{{- $ns := printf "build-%s" $guid }}
+{{- $jobs := include "bootstrap-tenant.jobNamespace" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: promotion-setup
+  namespace: {{ $jobs }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+data:
+  setup.py: |
+{{ .Files.Get "files/promotion/setup.py" | indent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lightwell-tenant-promotion-{{ $guid }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [gitops-promoter-gitlab]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [promoter.argoproj.io]
+    resources: [gitrepositories]
+    verbs: [get, create, patch]
+  - apiGroups: [tekton.dev]
+    resources: [pipelineruns]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lightwell-tenant-promotion-{{ $guid }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: lightwell-tenant-promotion-{{ $guid }}}
+subjects:
+  - {kind: ServiceAccount, name: lightwell-tenant-jobs, namespace: {{ $jobs }}}
+---
+# retiring acme-apps-<guid> (it deployed every app before QA and PROD)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lightwell-tenant-promotion-{{ $guid }}
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications]
+    resourceNames: [acme-apps-{{ $guid }}]
+    verbs: [get, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lightwell-tenant-promotion-{{ $guid }}
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: lightwell-tenant-promotion-{{ $guid }}}
+subjects:
+  - {kind: ServiceAccount, name: lightwell-tenant-jobs, namespace: {{ $jobs }}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: promotion-setup
+  namespace: {{ $jobs }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+    # a Job is immutable: Argo deletes and recreates it (as create-gitlab-tenant)
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      serviceAccountName: lightwell-tenant-jobs
+      restartPolicy: OnFailure
+      volumes:
+        - name: setup
+          configMap: {name: promotion-setup}
+      containers:
+        - name: setup
+          image: {{ .Values.jobAnsibleImage }}
+          command: [python3, /setup/setup.py]
+          volumeMounts:
+            - {name: setup, mountPath: /setup}
+          env:
+            - {name: GUID, value: {{ $guid | quote }}}
+            - {name: NAMESPACE, value: {{ $ns }}}
+            - {name: GITLAB_URL, value: {{ include "bootstrap-tenant.gitlabHost" . | quote }}}
+            # root's token is read by the script (Secret root-user-personal-token there), never printed
+            - {name: GITLAB_NAMESPACE, value: {{ .Values.gitlab.namespace | quote }}}
+            - {name: PROJECT, value: "{{ include "bootstrap-tenant.gitlabGroup" . }}/acme-deployment"}
+            - {name: HYDRATE_URL, value: "https://hydrate-deployment-{{ $guid }}.{{ .Values.deployer.domain }}"}
+            - {name: PROMOTER_URL, value: "https://promoter-webhook.{{ .Values.deployer.domain }}"}
+            - {name: ARGOCD_URL, value: {{ include "bootstrap-tenant.argoCdUrl" . | quote }}}
+            - {name: ARGOCD_NAMESPACE, value: {{ .Values.argocd.namespace | quote }}}
+{{- end }}
