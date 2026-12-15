@@ -1,0 +1,28 @@
+# The tenant's Trusted Profile Analyzer, read-only: its client secret only goes to the realm's token
+# endpoint (in the form body), the token it gets only to TPA's read API.
+id: lightwell-tpa
+display_name: TPA (${TENANT})
+description: The tenant's Trusted Profile Analyzer (SBOMs, advisories), read-only
+category: data
+credentials:
+  - name: client_secret
+    description: TPA OIDC client secret (tpa-cli)
+    env_vars: [TPA_CLIENT_SECRET]
+    required: true
+    auth_style: basic
+endpoints:
+  - host: ${KC_HOST}
+    port: 443
+    path: ${KC_TOKEN_PATH}
+    protocol: rest
+    enforcement: ${ENFORCEMENT}
+    request_body_credential_rewrite: true
+    rules:
+      - allow: {method: POST, path: "${KC_TOKEN_PATH}"}
+  - host: ${TPA_HOST}
+    port: 443
+    path: /api/**
+    protocol: rest
+    enforcement: ${ENFORCEMENT}
+    access: read-only
+binaries: [/usr/bin/python3.14]

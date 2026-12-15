@@ -22,10 +22,11 @@ spec:
           domain: {{ .Values.deployer.domain }}
         operator:
           interval: {{ .Values.eagleeye.operatorInterval }}
+        # follow the lab's own switches (openshell, gitopsPromoter), or forced here
         openshell:
-          enabled: {{ .Values.eagleeye.openshell }}
+          enabled: {{ or .Values.eagleeye.openshell .Values.openshell.enabled }}
         promotion:
-          enabled: {{ .Values.eagleeye.promotion }}
+          enabled: {{ or .Values.eagleeye.promotion .Values.gitopsPromoter.enabled }}
         cliImage: {{ .Values.cliImage }}
 {{ include "app-of-apps.syncPolicy" . | indent 2 }}
 {{- end }}

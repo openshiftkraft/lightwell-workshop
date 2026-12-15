@@ -240,6 +240,17 @@ sdlc:
   adaptPlan:
     enabled: true
     timeoutSec: 1800
+    # where the agent runs: agent-sandbox (an Agent Sandbox per run) or openshell (an OpenShell
+    # sandbox per run, needs bootstrap-infra openshell.enabled: deny-by-default policy, no secret in
+    # the sandbox (the gateway injects the GitLab, model and TPA credentials), an audit trail, and
+    # rules the agent proposes for a person to approve, after which the run is resumed)
+    runtime: agent-sandbox
+    openshell:
+      namespace: openshell
+      # the gateway's version (its CLI image openshell-cli:<version> is built in the namespace above)
+      version: 0.1.9
+      # enforce: denied traffic is blocked; audit: only logged
+      enforcement: enforce
     devspaces:
       enabled: true
       namespace: "" # default user-{guid}-devspaces (Che user ns)
