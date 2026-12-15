@@ -90,6 +90,10 @@ spec:
           fsGroup: null
         securityContext:
           runAsUser: null
+        # the gateway's Service is named after its Argo CD app (openshell-gateway), not the chart's
+        # default release name (openshell)
+        gateway:
+          serviceName: openshell-gateway
         oidc:
           provider: keycloak-oidc
           issuer: {{ $issuer }}
