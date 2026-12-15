@@ -208,9 +208,10 @@ gitopsPromoter:
   requeueDuration: 30s
 
 # OpenShell (NVIDIA): sandboxes for the tenants' remediation agent, with a policy, an audit trail and
-# rules people approve. Needed by bootstrap-tenant sdlc.adaptPlan.runtime: openshell.
+# rules people approve. Where every tenant's remediation agent runs (bootstrap-tenant
+# sdlc.adaptPlan.runtime: openshell, the default).
 openshell:
-  enabled: false
+  enabled: true
   namespace: openshell
   keycloakRealm: sso
   gateway:

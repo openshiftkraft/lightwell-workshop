@@ -240,11 +240,11 @@ sdlc:
   adaptPlan:
     enabled: true
     timeoutSec: 1800
-    # where the agent runs: agent-sandbox (an Agent Sandbox per run) or openshell (an OpenShell
-    # sandbox per run, needs bootstrap-infra openshell.enabled: deny-by-default policy, no secret in
-    # the sandbox (the gateway injects the GitLab, model and TPA credentials), an audit trail, and
-    # rules the agent proposes for a person to approve, after which the run is resumed)
-    runtime: agent-sandbox
+    # where the agent runs: openshell (an OpenShell sandbox per run, from bootstrap-infra openshell:
+    # deny-by-default policy, no secret in the sandbox (the gateway injects the GitLab, model and TPA
+    # credentials), an audit trail, and rules the agent proposes for a person to approve, after which
+    # the run is resumed). agent-sandbox (an Agent Sandbox per run) is the legacy runtime.
+    runtime: openshell
     openshell:
       namespace: openshell
       # the gateway's version (its CLI image openshell-cli:<version> is built in the namespace above)

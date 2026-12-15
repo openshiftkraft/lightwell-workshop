@@ -1,4 +1,4 @@
-{{- if and .Values.build.enabled .Values.sdlc.enabled (.Values.sdlc.adaptPlan.enabled | default true) (eq (.Values.sdlc.adaptPlan.runtime | default "agent-sandbox") "openshell") }}
+{{- if and .Values.build.enabled .Values.sdlc.enabled (.Values.sdlc.adaptPlan.enabled | default true) (eq (.Values.sdlc.adaptPlan.runtime | default "openshell") "openshell") }}
 {{- /*
 adapt-plan with its agent in an OpenShell sandbox (sdlc.adaptPlan.runtime: openshell; the gateway
 comes from bootstrap-infra openshell.enabled). Same name, params, task and agent as the Agent
