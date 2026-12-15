@@ -6,7 +6,7 @@
 # GitOps Promoter keeps PROD's promotion waiting until it is success.
 # Each verdict links to this run (its url), and, for EagleEye (annotation eagleeye.io/links), to the
 # build that made the image (the push PipelineRun of the commit the image is tagged with) and to the
-# policy applied (ConfigMap conforma-policy).
+# policy applied (ConfigMap conforma-policy-<hash>).
 # Environment: NAMESPACE, CONSOLE_URL, RUN_URL, POLICY, POLICY_URL, CERT_IDENTITY, CERT_ISSUER,
 # RHTAS_NAMESPACE.
 set -euo pipefail

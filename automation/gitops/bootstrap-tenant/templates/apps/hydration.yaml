@@ -9,12 +9,16 @@ what needs GitLab: the Promoter's token, its GitRepository, the first renders an
 {{- $ns := printf "build-%s" $guid }}
 {{- $conforma := .Values.apps.promotion.conforma }}
 {{- $console := include "bootstrap-tenant.consoleUrl" . }}
+{{- /* named after their content: the tenant app ignores ConfigMap data (ignoreDifferences), so a
+changed script or policy is a new ConfigMap, which it syncs, and the Task follows the new name */ -}}
+{{- $scripts := printf "hydrate-deployment-scripts-%s" (printf "%s%s" (.Files.Get "files/promotion/hydrate.py") (.Files.Get "files/promotion/conforma.sh") | sha256sum | trunc 8) }}
+{{- $policy := printf "conforma-policy-%s" ($conforma.policy | toString | sha256sum | trunc 8) }}
 {{- if $conforma.enabled }}
 # the policy Conforma applies to PROD's images (linked from each verdict)
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: conforma-policy
+  name: {{ $policy }}
   namespace: {{ $ns }}
   annotations:
     argocd.argoproj.io/sync-wave: "2"
@@ -25,7 +29,7 @@ data:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: hydrate-deployment-scripts
+  name: {{ $scripts }}
   namespace: {{ $ns }}
   annotations:
     argocd.argoproj.io/sync-wave: "2"
@@ -50,7 +54,7 @@ spec:
     - {name: run, type: string, default: "", description: "the PipelineRun (its logs are where Conforma's verdicts are explained)"}
   volumes:
     - {name: work, emptyDir: {}}
-    - {name: scripts, configMap: {name: hydrate-deployment-scripts}}
+    - {name: scripts, configMap: {name: {{ $scripts }}}}
   stepTemplate:
     image: {{ .Values.jobAnsibleImage }}
     volumeMounts:
@@ -92,9 +96,9 @@ spec:
         - {name: NAMESPACE, value: {{ $ns }}}
         - {name: CONSOLE_URL, value: {{ $console | quote }}}
         - {name: RUN_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/tekton.dev~v1~PipelineRun/$(params.run)/logs"}
-        - {name: POLICY_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/configmaps/conforma-policy"}
+        - {name: POLICY_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/configmaps/{{ $policy }}"}
         - name: POLICY
-          valueFrom: {configMapKeyRef: {name: conforma-policy, key: policy.yaml}}
+          valueFrom: {configMapKeyRef: {name: {{ $policy }}, key: policy.yaml}}
         - {name: CERT_IDENTITY, value: {{ $conforma.certificateIdentity | quote }}}
         - {name: CERT_ISSUER, value: {{ $conforma.certificateOidcIssuer | quote }}}
         - {name: RHTAS_NAMESPACE, value: {{ $conforma.rhtasNamespace | quote }}}
