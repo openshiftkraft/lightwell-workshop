@@ -132,6 +132,12 @@ def factory_url(
     return f"{base}/#{repo_url}"
 
 
+def automerges(risk_class: str) -> bool:
+    """A LOW risk application's request is merged by GitLab once its pipeline succeeds
+    (Renovate sets auto-merge when it opens it); every other one is merged by a person."""
+    return (risk_class or "").strip().upper() == "LOW"
+
+
 def _pr_body(
     risk_class: str,
     approval: str,
@@ -148,10 +154,15 @@ def _pr_body(
     """
     risk = risk_class or "NONE"
     recorded = approval or "unspecified"
+    merge = (
+        "GitLab merges the request once the pipeline succeeds (risk class LOW)."
+        if automerges(risk_class)
+        else "A person merges the request."
+    )
     parts = [
         "Lightwell rebuild of {{{depName}}} from {{{currentVersion}}} to {{{newVersion}}}.\n\n"
         "Renovate changed the dependency version. The pipeline measures that change. "
-        "A person merges the request.\n\n"
+        f"{merge}\n\n"
         "<!-- lw:validation:start -->\n"
         "| Check | Status | Details |\n"
         "|---|---|---|\n"
@@ -232,6 +243,10 @@ def renovate_job(
         "prBodyNotes": [_pr_body(risk_class, approval, factory, app=app, branch="{{{branchName}}}")],
         "prBodyTemplate": "{{{notes}}}",
     }
+    if automerges(risk_class):
+        # GitLab's "merge when pipeline succeeds", set when the request is opened: the project only
+        # merges once build-pull-request is green, so a failed validation is never merged
+        config.update({"automerge": True, "automergeType": "pr", "platformAutomerge": True})
     encoded = json.dumps(config)
     if "github>lightwell" in encoded or "packages.redhat.com" in encoded:
         raise RuntimeError("Renovate config still points at the upstream registry")

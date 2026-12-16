@@ -25,7 +25,7 @@ You have now used both approaches to automating CVE remediation with Red Hat Lig
 
 | *Who decides whether it may ship*
 | Always you
-| `.lightwell/policy.json` in each repository — `auto_approve` merges itself, `needs_approval` waits for a person
+| `.lightwell/policy.json` in each repository — a `LOW` risk class merges itself once the pipeline succeeds, any other waits for a person
 
 | *What a reviewer sees*
 | A one-line version bump

@@ -67,6 +67,35 @@ class PlanTest(unittest.TestCase):
         self.assertIn("No applications", plan.comment)
 
 
+class AutomergeTest(unittest.TestCase):
+    def config(self, risk):
+        job = intake.renovate_job(
+            app="benefits-mgmt-app",
+            gitlab_group="acme-demo",
+            namespace="user-demo-renovate",
+            gitlab_endpoint="https://gitlab.example/api/v4",
+            nexus_host="nexus.example.com",
+            nexus_password="secret",
+            gav="org.apache.commons:commons-text:1.9.rhlw-00002",
+            risk_class=risk,
+        )
+        env = job["spec"]["template"]["spec"]["containers"][0]["env"]
+        return json.loads(next(e["value"] for e in env if e["name"] == "RENOVATE_CONFIG"))
+
+    def test_low_risk_merges_once_the_pipeline_succeeds(self):
+        cfg = self.config("low")
+        self.assertTrue(cfg["automerge"])
+        self.assertEqual(cfg["automergeType"], "pr")
+        self.assertTrue(cfg["platformAutomerge"])
+        self.assertIn("GitLab merges the request", cfg["prBodyNotes"][0])
+
+    def test_other_risk_classes_wait_for_a_person(self):
+        for risk in ("HIGH", "MEDIUM", ""):
+            cfg = self.config(risk)
+            self.assertNotIn("automerge", cfg)
+            self.assertIn("A person merges the request.", cfg["prBodyNotes"][0])
+
+
 class RenovateJobTest(unittest.TestCase):
     def test_job_does_not_extend_the_upstream_preset(self):
         job = intake.renovate_job(

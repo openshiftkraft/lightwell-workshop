@@ -1,4 +1,7 @@
 {{- if and (eq (include "bootstrap-tenant.drive" .) "tekton") .Values.sdlc.enabled .Values.build.enabled }}
+{{- /* named after its content: the tenant app ignores ConfigMap data (ignoreDifferences), so a
+changed script is a new ConfigMap, which it syncs, and the Pipeline follows the new name */ -}}
+{{- $script := printf "lightwell-intake-script-%s" (.Files.Get "files/lightwell_intake.py" | sha256sum | trunc 8) }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -110,7 +113,7 @@ subjects:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: lightwell-intake-script
+  name: {{ $script }}
   namespace: build-{{ .Values.guid }}
   annotations:
     argocd.argoproj.io/sync-wave: "1"
@@ -177,7 +180,7 @@ spec:
         volumes:
           - name: script
             configMap:
-              name: lightwell-intake-script
+              name: {{ $script }}
     - name: query-tpa
       runAfter: [create-parent]
       params:
@@ -218,7 +221,7 @@ spec:
         volumes:
           - name: script
             configMap:
-              name: lightwell-intake-script
+              name: {{ $script }}
     - name: generate-brief
       runAfter: [query-tpa]
       params:
@@ -255,7 +258,7 @@ spec:
         volumes:
           - name: script
             configMap:
-              name: lightwell-intake-script
+              name: {{ $script }}
     - name: create-children
       runAfter: [generate-brief]
       params:
@@ -292,7 +295,7 @@ spec:
         volumes:
           - name: script
             configMap:
-              name: lightwell-intake-script
+              name: {{ $script }}
     - name: create-renovate
       runAfter: [create-children]
       params:
@@ -329,7 +332,7 @@ spec:
         volumes:
           - name: script
             configMap:
-              name: lightwell-intake-script
+              name: {{ $script }}
 ---
 apiVersion: triggers.tekton.dev/v1beta1
 kind: TriggerBinding

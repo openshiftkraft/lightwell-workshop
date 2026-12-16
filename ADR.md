@@ -1171,6 +1171,16 @@ Copy and fill for each new decision:
 | **Decision** | (1) Expandable parent/child grouping with triangle expanders, indented child cells, blue stripe, persisted expand state. (2) Parent/child links with truncated descriptions in detail view. (3) Attachment API (POST multipart or JSON base64, GET list, GET download). (4) `formatInlineMd` extended for relative path links. (5) `In Progress` added to `OPEN_STATES`. |
 | **Consequences** | UI shows the remediation hierarchy clearly. Agents can attach analysis reports to tickets. |
 
+## ADR-102 — Renovate auto-merges LOW risk Lightwell merge requests
+
+| Field | Content |
+|-------|---------|
+| **Date** | 2026-12-16 |
+| **Title** | A LOW risk application's Lightwell merge request is merged by GitLab once its pipeline succeeds |
+| **Context** | Every Lightwell merge request waited for a person ([ADR-069](#adr-069--tekton-runs-are-the-remediation-control-plane)), also for applications whose policy says the change is low risk. The safety the person added is already in GitLab: `only_allow_merge_if_pipeline_succeeds` holds every merge request until `build-pull-request` (the validation table) is green, and a request with no pipeline yet is `ci_must_pass`. PROD is still held by Conforma. |
+| **Decision** | `renovate_job()` adds `automerge`, `automergeType: pr` and `platformAutomerge` to the Renovate configuration when the application's `.lightwell/policy.json` has `riskClass: LOW`: Renovate sets GitLab's "merge when pipeline succeeds" when it opens the request. Any other risk class (HIGH, MEDIUM, none) is merged by a person, as before. The request's description says which. `report-generator-app` (owner `renovate`) is not concerned: the intake makes no Renovate Job for it. The intake script's ConfigMap is named by content hash, so tenants run the new script (the tenant application ignores ConfigMap data). |
+| **Consequences** | A LOW risk remediation goes from publication to PROD with no person: merge on a green pipeline, build, QA, PROD after Conforma, Snow resolved. A failed validation is never merged and goes to the adapt-plan path as before. Module 3's low-risk section shows the request merging itself. If GitLab refuses auto-merge before the pipeline exists, the request stays open for a person (fails safe). |
+
 ## ADR-101 — MLflow from RHOAI as a second trace sink, via collector fan-out
 
 | Field | Content |
