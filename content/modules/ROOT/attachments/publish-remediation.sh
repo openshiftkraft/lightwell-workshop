@@ -26,7 +26,8 @@ set -euo pipefail
 # When run from a checked-out tree, prefer the sibling builder. Lab content
 # uses `curl …/publish-remediation.sh | bash -s -- …`, so BASH_SOURCE is a
 # pipe fd with no sibling — fall back to the embedded copy below.
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)
+# BASH_SOURCE is unset when piped via curl|bash; guard against set -u.
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]:-}")" 2>/dev/null && pwd || true)
 BUILD_OSV_PY=""
 if [ -n "${SCRIPT_DIR}" ] && [ -f "${SCRIPT_DIR}/build-osv-advisory.py" ]; then
   BUILD_OSV_PY="${SCRIPT_DIR}/build-osv-advisory.py"
@@ -117,72 +118,10 @@ echo "  Nexus host: ${NEXUS_HOST}"
 echo "  Nexus namespace: ${NEXUS_NS}"
 echo ""
 
-# Create POM
-echo "--- Creating POM ---"
+# POM generation is deferred until after JAR sourcing — when the GitLab
+# rhlw-seed repo has this version, its POM (with full dependencies and
+# license) is used instead of a generated minimal POM.
 POM_FILE=$(mktemp)
-
-# Carry the upstream licence into the remediated POM. A real Lightwell rebuild
-# keeps the original licence; a POM that declares none reads as "the licence
-# was removed" to anything comparing the two, which is exactly what the
-# merge request's License compliance check does.
-# Most artifacts declare no <licenses> of their own: commons-text inherits
-# Apache-2.0 from commons-parent -> org.apache:apache. Reading only the
-# artifact's own POM finds nothing, publishes a licence-less artifact, and
-# leaves License compliance stuck on "the remediated POM declares no licence".
-# So follow <parent> the way Maven does.
-LICENSE_BLOCK=$(python3 -c "
-import re, ssl, sys, urllib.request
-base, group_path, artifact, version = sys.argv[1:5]
-ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-
-def pom_for(gpath, art, ver):
-    url = '%s/%s/%s/%s/%s-%s.pom' % (base, gpath, art, ver, art, ver)
-    try:
-        with urllib.request.urlopen(url, context=ctx, timeout=30) as f:
-            return f.read().decode('utf-8', 'replace')
-    except Exception:
-        return None
-
-for _ in range(4):
-    pom = pom_for(group_path, artifact, version)
-    if pom is None:
-        break
-    m = re.search(r'<licenses>.*?</licenses>', pom, re.S)
-    if m:
-        print('    ' + m.group(0).strip())
-        break
-    par = re.search(r'<parent>(.*?)</parent>', pom, re.S)
-    if not par:
-        break
-    def tag(name):
-        t = re.search(r'<%s>([^<]+)</%s>' % (name, name), par.group(1))
-        return t.group(1).strip() if t else None
-    g, a, v = tag('groupId'), tag('artifactId'), tag('version')
-    if not (g and a and v):
-        break
-    group_path, artifact, version = g.replace('.', '/'), a, v
-" "https://${NEXUS_HOST}/repository/maven-public" "${GROUP_PATH}" "${ARTIFACT_ID}" "${BASE_VERSION}" 2>/dev/null || true)
-if [ -n "${LICENSE_BLOCK}" ]; then
-  echo "  Carrying upstream licence through"
-else
-  echo "  WARN: no <licenses> found upstream for ${ARTIFACT_ID} ${BASE_VERSION}"
-fi
-
-cat > "${POM_FILE}" <<POMEOF
-<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
-    <modelVersion>4.0.0</modelVersion>
-    <groupId>${GROUP_ID}</groupId>
-    <artifactId>${ARTIFACT_ID}</artifactId>
-    <version>${RHLW_VERSION}</version>
-    <name>${DESCRIPTION}</name>
-    <description>Lightwell-remediated build of ${ARTIFACT_ID} ${BASE_VERSION}</description>
-${LICENSE_BLOCK}
-</project>
-POMEOF
-echo "  POM created"
 
 # Build / select the remediated JAR.
 #
@@ -191,16 +130,49 @@ echo "  POM created"
 # MUST use a real remediated binary — restamping upstream leaves
 # SwiftMessageParserIT green and breaks the adapt-plan demo. Prefer, in order:
 #   1) REMEDIATED_JAR=/path/to.jar
-#   2) remediation-helper/fixtures/<g>-<a>-<rhlw>.jar (when SCRIPT_DIR known)
-#   3) same basename next to this script (Showroom _attachments/ sibling)
-#   4) ~/.m2/repository/.../<rhlw>/<a>-<rhlw>.jar
-#   5) download from this tenant's Showroom _attachments/ (curl|bash path)
+#   2) tenant GitLab rhlw-seed repo (Maven layout: groupPath/artifactId/version/)
+#   3) remediation-helper/fixtures/<g>-<a>-<rhlw>.jar (when SCRIPT_DIR known)
+#   4) same basename next to this script (Showroom _attachments/ sibling)
+#   5) ~/.m2/repository/.../<rhlw>/<a>-<rhlw>.jar
 #   6) restamp upstream (forbidden for the org.json junction GAV)
-echo "--- Creating JAR ---"
+echo "--- Resolving remediated JAR ---"
 JAR_FILE=$(mktemp)
 JAR_SOURCE=""
 FIXTURE_NAME="${GROUP_ID}-${ARTIFACT_ID}-${RHLW_VERSION}.jar"
 M2_JAR="${HOME}/.m2/repository/${GROUP_PATH}/${ARTIFACT_ID}/${RHLW_VERSION}/${ARTIFACT_ID}-${RHLW_VERSION}.jar"
+
+# Derive the GitLab host from the Nexus route (same apps domain).
+APPS_DOMAIN=$(echo "${NEXUS_HOST}" | sed "s/^nexus-lightwell-nexus-${GUID}\.//")
+GITLAB_RAW_HOST="gitlab-gitlab.${APPS_DOMAIN}"
+# The tenant GitLab group follows the acme-{guid} convention.
+GITLAB_GROUP="acme-${GUID}"
+
+# Base URL for raw file downloads from the rhlw-seed repo.
+GITLAB_SEED_BASE="https://${GITLAB_RAW_HOST}/${GITLAB_GROUP}/rhlw-seed/-/raw/main"
+# Version directory path in the seed repo (Maven layout).
+SEED_VERSION_DIR="${GROUP_PATH}/${ARTIFACT_ID}/${RHLW_VERSION}"
+
+# Check whether the rhlw-seed repo has this exact remediation version.
+# When it does, we download ALL artifacts (jar, pom, sources, javadoc,
+# SBOM, provenance, signatures, checksums, maven-metadata) and upload
+# them to Nexus as-is — no generated POM, no restamp, no synthetic metadata.
+# This flag controls whether we skip POM/metadata generation later.
+SEED_FROM_GITLAB=false
+
+fetch_gitlab_seed() {
+  local jar_path="${SEED_VERSION_DIR}/${ARTIFACT_ID}-${RHLW_VERSION}.jar"
+  local url="${GITLAB_SEED_BASE}/${jar_path}"
+  echo "  Looking for remediated JAR in GitLab rhlw-seed repo..."
+  echo "  URL: ${url}"
+  if curl -sfk --max-time 120 -o "${JAR_FILE}" "${url}" && [ -s "${JAR_FILE}" ]; then
+    JAR_SOURCE="gitlab rhlw-seed ${jar_path}"
+    SEED_FROM_GITLAB=true
+    return 0
+  fi
+  echo "  Not found in rhlw-seed repo"
+  return 1
+}
+
 FIXTURE_JAR=""
 if [ -n "${SCRIPT_DIR}" ] && [ -f "${SCRIPT_DIR}/fixtures/${FIXTURE_NAME}" ]; then
   FIXTURE_JAR="${SCRIPT_DIR}/fixtures/${FIXTURE_NAME}"
@@ -214,50 +186,25 @@ if [ "${GROUP_ID}" = "org.json" ] && [ "${ARTIFACT_ID}" = "json" ] \
   IS_ORGJSON_JUNCTION=true
 fi
 
-fetch_showroom_fixture() {
-  # curl|bash has no SCRIPT_DIR fixtures; pull the jar Antora already serves.
-  local host url
-  if [ -n "${FIXTURE_URL:-}" ]; then
-    url="${FIXTURE_URL}"
-  else
-    host="${SHOWROOM_HOST:-}"
-    if [ -z "${host}" ] && [ -n "${NEXUS_HOST:-}" ]; then
-      local domain
-      domain=$(echo "${NEXUS_HOST}" | sed 's/^[^.]*\.//')
-      host="showroom-${NAMESPACE:-user-${GUID}-showroom}.${domain}"
-    fi
-    if [ -z "${host}" ]; then
-      return 1
-    fi
-    url="https://${host}/modules/_attachments/${FIXTURE_NAME}"
-  fi
-  echo "  Fetching hard-stop jar from ${url}"
-  if curl -sfk --max-time 120 -o "${JAR_FILE}" "${url}" && [ -s "${JAR_FILE}" ]; then
-    JAR_SOURCE="showroom attachment ${url}"
-    return 0
-  fi
-  return 1
-}
-
 if [ -n "${REMEDIATED_JAR:-}" ] && [ -f "${REMEDIATED_JAR}" ]; then
   cp "${REMEDIATED_JAR}" "${JAR_FILE}"
   JAR_SOURCE="REMEDIATED_JAR=${REMEDIATED_JAR}"
+# Preferred source: tenant GitLab rhlw-seed repo (public, always available)
+elif fetch_gitlab_seed; then
+  :
 elif [ -n "${FIXTURE_JAR}" ]; then
   cp "${FIXTURE_JAR}" "${JAR_FILE}"
   JAR_SOURCE="fixture ${FIXTURE_JAR}"
 elif [ -f "${M2_JAR}" ]; then
   cp "${M2_JAR}" "${JAR_FILE}"
   JAR_SOURCE="local m2 ${M2_JAR}"
-elif [ "${IS_ORGJSON_JUNCTION}" = true ] && fetch_showroom_fixture; then
-  :
 elif [ "${IS_ORGJSON_JUNCTION}" = true ]; then
   echo "ERROR: org.json junction requires the nesting hard-stop jar." >&2
   echo "  Restamping upstream ${BASE_VERSION} leaves SwiftMessageParserIT green." >&2
   echo "  Provide one of:" >&2
+  echo "    GitLab rhlw-seed repo: ${GROUP_PATH}/${ARTIFACT_ID}/${RHLW_VERSION}/${ARTIFACT_ID}-${RHLW_VERSION}.jar" >&2
   echo "    REMEDIATED_JAR=/path/to/json-${RHLW_VERSION}.jar" >&2
   echo "    ${SCRIPT_DIR:-.}/fixtures/${FIXTURE_NAME}" >&2
-  echo "    Showroom attachment modules/_attachments/${FIXTURE_NAME}" >&2
-  echo "    FIXTURE_URL=https://…/${FIXTURE_NAME}" >&2
   echo "    ${M2_JAR}" >&2
   rm -f "${JAR_FILE}"
   exit 1
@@ -327,12 +274,88 @@ PY
   fi
   echo "  Verified nesting hard-stop marker in JSONML.class"
 fi
-echo "  JAR created"
+echo "  JAR resolved"
 
-# Create maven-metadata.xml
-echo "--- Creating Maven metadata ---"
-META_FILE=$(mktemp)
-cat > "${META_FILE}" <<METAEOF
+# ---------------------------------------------------------------------------
+# Nexus upload — two paths depending on whether the full seed is available.
+# ---------------------------------------------------------------------------
+REPO="lightwell-remediated"
+BASE_URL="https://${NEXUS_HOST}/repository/${REPO}/${GROUP_PATH}/${ARTIFACT_ID}"
+
+# Helper: upload a single file to the Nexus hosted repo via PUT.
+nexus_put() {
+  local remote_path="$1" local_file="$2" label="$3"
+  local http
+  http=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
+    "${BASE_URL}/${remote_path}" \
+    -H "Content-Type: application/octet-stream" \
+    --data-binary @"${local_file}" -o /dev/null -w "%{http_code}")
+  printf "  %-60s HTTP %s\n" "${label}" "${http}"
+}
+
+echo ""
+echo "--- Publishing to Nexus (${REPO}) ---"
+
+if [ "${SEED_FROM_GITLAB}" = true ]; then
+  # -------------------------------------------------------------------------
+  # Full seed path: the rhlw-seed repo has all artifacts for this version
+  # (jar, pom, sources, javadoc, SBOM, provenance, signatures, checksums).
+  # Download and upload each file to Nexus as-is — no generated POM, no
+  # generated metadata, no restamp. This preserves the real Lightwell POM
+  # (with dependencies/licenses), GPG signatures, and provenance.
+  # -------------------------------------------------------------------------
+  echo "  Uploading all artifacts from GitLab rhlw-seed repo..."
+  SEED_TMPDIR=$(mktemp -d)
+
+  # List every file in the version directory via the GitLab Tree API.
+  TREE_URL="https://${GITLAB_RAW_HOST}/api/v4/projects/${GITLAB_GROUP}%2Frhlw-seed/repository/tree?path=${SEED_VERSION_DIR}&per_page=100"
+  SEED_FILES=$(curl -sfk "${TREE_URL}" | python3 -c "
+import json, sys
+for f in json.load(sys.stdin):
+    if f['type'] == 'blob':
+        print(f['name'])
+" 2>/dev/null || true)
+
+  if [ -z "${SEED_FILES}" ]; then
+    echo "  WARN: could not list files in rhlw-seed/${SEED_VERSION_DIR}"
+    echo "  Falling back to JAR-only upload"
+    SEED_FROM_GITLAB=false
+  fi
+fi
+
+if [ "${SEED_FROM_GITLAB}" = true ]; then
+  # Upload every file from the seed version directory.
+  SEED_COUNT=0
+  for fname in ${SEED_FILES}; do
+    local_path="${SEED_TMPDIR}/${fname}"
+    raw_url="${GITLAB_SEED_BASE}/${SEED_VERSION_DIR}/${fname}"
+    if curl -sfk --max-time 120 -o "${local_path}" "${raw_url}" && [ -s "${local_path}" ]; then
+      nexus_put "${RHLW_VERSION}/${fname}" "${local_path}" "${fname}"
+      SEED_COUNT=$((SEED_COUNT + 1))
+    else
+      echo "  WARN: failed to download ${fname}"
+    fi
+  done
+
+  # Upload the artifact-level maven-metadata.xml (lists all versions).
+  META_RAW_URL="${GITLAB_SEED_BASE}/${GROUP_PATH}/${ARTIFACT_ID}/maven-metadata.xml"
+  META_LOCAL="${SEED_TMPDIR}/maven-metadata.xml"
+  if curl -sfk --max-time 30 -o "${META_LOCAL}" "${META_RAW_URL}" && [ -s "${META_LOCAL}" ]; then
+    nexus_put "maven-metadata.xml" "${META_LOCAL}" "maven-metadata.xml"
+    SEED_COUNT=$((SEED_COUNT + 1))
+    # Also upload maven-metadata.xml checksums if present.
+    for ext in md5 sha1 sha256; do
+      CSUM_URL="${META_RAW_URL}.${ext}"
+      CSUM_LOCAL="${SEED_TMPDIR}/maven-metadata.xml.${ext}"
+      if curl -sfk --max-time 10 -o "${CSUM_LOCAL}" "${CSUM_URL}" && [ -s "${CSUM_LOCAL}" ]; then
+        nexus_put "maven-metadata.xml.${ext}" "${CSUM_LOCAL}" "maven-metadata.xml.${ext}"
+        SEED_COUNT=$((SEED_COUNT + 1))
+      fi
+    done
+  else
+    echo "  WARN: no maven-metadata.xml in rhlw-seed — generating one"
+    # Fall back to a generated metadata with just this version.
+    cat > "${META_LOCAL}" <<METAEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <metadata>
   <groupId>${GROUP_ID}</groupId>
@@ -346,34 +369,116 @@ cat > "${META_FILE}" <<METAEOF
   </versioning>
 </metadata>
 METAEOF
-echo "  Metadata created"
+    nexus_put "maven-metadata.xml" "${META_LOCAL}" "maven-metadata.xml (generated)"
+  fi
 
-# Upload to Nexus
-REPO="lightwell-remediated"
-BASE_URL="https://${NEXUS_HOST}/repository/${REPO}/${GROUP_PATH}/${ARTIFACT_ID}"
+  echo "  ${SEED_COUNT} artifacts uploaded from rhlw-seed"
+  rm -rf "${SEED_TMPDIR}"
 
-echo ""
-echo "--- Publishing to Nexus (${REPO}) ---"
+else
+  # -------------------------------------------------------------------------
+  # Fallback path: no full seed available. Generate a minimal POM (with
+  # upstream license walked from parent POMs) and a single-version
+  # maven-metadata.xml. Upload POM + JAR + metadata.
+  # -------------------------------------------------------------------------
+  echo "--- Creating POM (generated) ---"
 
-echo -n "  Uploading POM... "
-HTTP=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
-  "${BASE_URL}/${RHLW_VERSION}/${ARTIFACT_ID}-${RHLW_VERSION}.pom" \
-  -H "Content-Type: application/xml" --data-binary @"${POM_FILE}" -o /dev/null -w "%{http_code}")
-echo "HTTP ${HTTP}"
+  # Carry the upstream licence into the remediated POM. A real Lightwell
+  # rebuild keeps the original licence; a POM that declares none reads as
+  # "the licence was removed" to anything comparing the two.
+  LICENSE_BLOCK=$(python3 -c "
+import re, ssl, sys, urllib.request
+base, group_path, artifact, version = sys.argv[1:5]
+ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
 
-echo -n "  Uploading JAR... "
-HTTP=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
-  "${BASE_URL}/${RHLW_VERSION}/${ARTIFACT_ID}-${RHLW_VERSION}.jar" \
-  -H "Content-Type: application/java-archive" --data-binary @"${JAR_FILE}" -o /dev/null -w "%{http_code}")
-echo "HTTP ${HTTP}"
+def pom_for(gpath, art, ver):
+    url = '%s/%s/%s/%s/%s-%s.pom' % (base, gpath, art, ver, art, ver)
+    try:
+        with urllib.request.urlopen(url, context=ctx, timeout=30) as f:
+            return f.read().decode('utf-8', 'replace')
+    except Exception:
+        return None
 
-echo -n "  Uploading metadata... "
-HTTP=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
-  "${BASE_URL}/maven-metadata.xml" \
-  -H "Content-Type: application/xml" --data-binary @"${META_FILE}" -o /dev/null -w "%{http_code}")
-echo "HTTP ${HTTP}"
+for _ in range(4):
+    pom = pom_for(group_path, artifact, version)
+    if pom is None:
+        break
+    m = re.search(r'<licenses>.*?</licenses>', pom, re.S)
+    if m:
+        print('    ' + m.group(0).strip())
+        break
+    par = re.search(r'<parent>(.*?)</parent>', pom, re.S)
+    if not par:
+        break
+    def tag(name):
+        t = re.search(r'<%s>([^<]+)</%s>' % (name, name), par.group(1))
+        return t.group(1).strip() if t else None
+    g, a, v = tag('groupId'), tag('artifactId'), tag('version')
+    if not (g and a and v):
+        break
+    group_path, artifact, version = g.replace('.', '/'), a, v
+" "https://${NEXUS_HOST}/repository/maven-public" "${GROUP_PATH}" "${ARTIFACT_ID}" "${BASE_VERSION}" 2>/dev/null || true)
+  if [ -n "${LICENSE_BLOCK}" ]; then
+    echo "  Carrying upstream licence through"
+  else
+    echo "  WARN: no <licenses> found upstream for ${ARTIFACT_ID} ${BASE_VERSION}"
+  fi
 
-rm -f "${POM_FILE}" "${JAR_FILE}" "${META_FILE}" "${STAMP_FILE:-}" "${PLACEHOLDER_FILE:-}"
+  cat > "${POM_FILE}" <<POMEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>${GROUP_ID}</groupId>
+    <artifactId>${ARTIFACT_ID}</artifactId>
+    <version>${RHLW_VERSION}</version>
+    <name>${DESCRIPTION}</name>
+    <description>Lightwell-remediated build of ${ARTIFACT_ID} ${BASE_VERSION}</description>
+${LICENSE_BLOCK}
+</project>
+POMEOF
+  echo "  POM created"
+
+  echo -n "  Uploading POM... "
+  HTTP=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
+    "${BASE_URL}/${RHLW_VERSION}/${ARTIFACT_ID}-${RHLW_VERSION}.pom" \
+    -H "Content-Type: application/xml" --data-binary @"${POM_FILE}" -o /dev/null -w "%{http_code}")
+  echo "HTTP ${HTTP}"
+
+  echo -n "  Uploading JAR... "
+  HTTP=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
+    "${BASE_URL}/${RHLW_VERSION}/${ARTIFACT_ID}-${RHLW_VERSION}.jar" \
+    -H "Content-Type: application/java-archive" --data-binary @"${JAR_FILE}" -o /dev/null -w "%{http_code}")
+  echo "HTTP ${HTTP}"
+
+  # Generate and upload a single-version maven-metadata.xml.
+  META_FILE=$(mktemp)
+  cat > "${META_FILE}" <<METAEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+  <groupId>${GROUP_ID}</groupId>
+  <artifactId>${ARTIFACT_ID}</artifactId>
+  <versioning>
+    <latest>${RHLW_VERSION}</latest>
+    <release>${RHLW_VERSION}</release>
+    <versions>
+      <version>${RHLW_VERSION}</version>
+    </versions>
+  </versioning>
+</metadata>
+METAEOF
+
+  echo -n "  Uploading metadata... "
+  HTTP=$(curl -sk -u "admin:${NEXUS_PASS}" -X PUT \
+    "${BASE_URL}/maven-metadata.xml" \
+    -H "Content-Type: application/xml" --data-binary @"${META_FILE}" -o /dev/null -w "%{http_code}")
+  echo "HTTP ${HTTP}"
+
+  rm -f "${META_FILE}"
+fi
+
+rm -f "${POM_FILE}" "${JAR_FILE}" "${STAMP_FILE:-}" "${PLACEHOLDER_FILE:-}"
 
 echo ""
 echo "  ${GROUP_ID}:${ARTIFACT_ID}:${RHLW_VERSION}"
@@ -386,11 +491,7 @@ echo ""
 echo "--- Discovering TPA ---"
 TPA_NS="tpa-${GUID}"
 
-# Derive TPA and SSO hostnames from the Nexus hostname
-# Nexus:  nexus-lightwell-nexus-{guid}.apps.{cluster}
-# TPA:    tpa-{guid}.apps.{cluster}
-# SSO:    sso.apps.{cluster}
-APPS_DOMAIN=$(echo "${NEXUS_HOST}" | sed "s/^nexus-lightwell-nexus-${GUID}\.//")
+# APPS_DOMAIN was derived earlier (JAR sourcing section).
 # Prefer the real server Route. tpa-{guid} is the tpa-short-url Route, which
 # serves the UI redirect but not /api, so every API call against it returns
 # nothing and the script dies on pipefail with no message.
@@ -590,7 +691,12 @@ echo "--- Publishing Lightwell OSV advisories ---"
 echo "  (GHSA/OSV enrichment + curated sinks when known)"
 echo ""
 
-TERM_WIDTH=$(tput cols 2>/dev/null || echo 120)
+# Detect terminal width via /dev/tty — works even in curl|bash where
+# stdin is a pipe and tput/stty on stdin return the default 80.
+TERM_WIDTH=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+if [ -z "${TERM_WIDTH}" ] || [ "${TERM_WIDTH}" -lt 40 ] 2>/dev/null; then
+  TERM_WIDTH=160
+fi
 FIXED_COLS=55
 TITLE_WIDTH=$((TERM_WIDTH - FIXED_COLS))
 if [ "${TITLE_WIDTH}" -lt 20 ]; then TITLE_WIDTH=20; fi
@@ -852,6 +958,9 @@ def main() -> int:
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2)
         fh.write("\n")
+    # Debug diagnostic: aliases, CVSS vector, and sink count from the
+    # curated SINK_CATALOG (taint-analysis entry points for rgctl).
+    # Printed to stderr so it does not interfere with structured output.
     sinks = (doc["affected"][0].get("ecosystem_specific") or {}).get(
         "affected_methods"
     ) or []
@@ -907,6 +1016,8 @@ except Exception:
   CVE_CVSS=$(printf '%s' "${CVE_INFO}" | cut -f1)
   CVE_TITLE=$(printf '%s' "${CVE_INFO}" | cut -f2-)
 
+  # Suppress the builder's stderr diagnostic (aliases/severity/sinks)
+  # so it does not appear inline in the advisory table output.
   if ! build_osv_advisory \
       --out "${OSV_FILE}" \
       --adv-id "${ADV_ID}" \
@@ -917,7 +1028,7 @@ except Exception:
       --rhlw-version "${RHLW_VERSION}" \
       --description "${DESCRIPTION}" \
       --published "${NOW}" \
-      --modified "${NOW}"; then
+      --modified "${NOW}" 2>/dev/null; then
     if [ ${#CVE_TITLE} -gt ${TITLE_WIDTH} ]; then CVE_TITLE="${CVE_TITLE:0:$((TITLE_WIDTH - 3))}..."; fi
     printf "  %-18s %-16s %-15s %s\n" "${ADV_ID}" "${CVE_ID}" "(build fail)" "${CVE_TITLE}"
     SKIPPED=$((SKIPPED + 1))
