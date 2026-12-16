@@ -2,8 +2,8 @@
 {{- /*
 QA then PROD for each app (gitlab.appSeeds), promoted by GitOps Promoter. The hydration Pipeline
 (hydration.yaml) renders acme-deployment's main into environment/<app>/<env>-next; the Promoter
-merges it into environment/<app>/<env> (QA by itself, PROD by itself or by a person, from the
-app's policy.approval) and Argo CD deploys each environment branch into user-<guid>-app.
+merges it into environment/<app>/<env> (QA by itself, PROD always by a person, who merges PROD's
+promotion merge request) and Argo CD deploys each environment branch into user-<guid>-app.
 Wave 4: after promotion-setup (wave 3), which makes the Promoter's GitLab access and the branches.
 */ -}}
 {{- $guid := .Values.guid }}
@@ -12,7 +12,6 @@ Wave 4: after promotion-setup (wave 3), which makes the Promoter's GitLab access
 {{- $conforma := .Values.apps.promotion.conforma.enabled }}
 {{- range .Values.gitlab.appSeeds }}
 {{- $app := .name }}
-{{- $manual := eq ((.policy | default dict).approval | default "") "needs_approval" }}
 ---
 apiVersion: promoter.argoproj.io/v1alpha1
 kind: PromotionStrategy
@@ -33,8 +32,8 @@ spec:
     - branch: environment/{{ $app }}/qa
       autoMerge: true
     - branch: environment/{{ $app }}/prod
-      # needs_approval: a person merges PROD's promotion merge request
-      autoMerge: {{ not $manual }}
+      # every app: a person merges PROD's promotion merge request
+      autoMerge: false
       {{- if $conforma }}
       # the image PROD would run passes Conforma (hydration.yaml, task conforma)
       proposedCommitStatuses:

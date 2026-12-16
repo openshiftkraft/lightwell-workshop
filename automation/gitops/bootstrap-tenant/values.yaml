@@ -303,9 +303,9 @@ apps:
   # QA then PROD per app, promoted by GitOps Promoter (needs promotion.enabled in bootstrap-infra).
   # Off: one Application acme-apps-<guid> deploys every app (PROD only). On: acme-deployment's main
   # stays the source; a push to it renders each app and environment into its own branch
-  # (environment/<app>/<env>), QA is promoted once rendered, PROD once QA is healthy: by itself, or
-  # by a person merging the promotion merge request when the app's policy.approval is
-  # needs_approval. Each app runs as <app>-qa and <app>-prod in user-<guid>-app.
+  # (environment/<app>/<env>), QA is promoted once rendered; PROD, once QA is healthy and Conforma
+  # passed, by a person merging the promotion merge request (every app, ADR-103). Each app runs as
+  # <app>-qa and <app>-prod in user-<guid>-app.
   promotion:
     enabled: true
     # Conforma gate on PROD: the image PROD would run must be signed by Tekton Chains (keyless,
