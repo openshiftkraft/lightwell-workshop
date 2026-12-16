@@ -8,7 +8,7 @@ Architectural decisions that back these items live in [ADR.md](ADR.md). **Always
 update ADR.md in the same change** when you add, change, or close a Handoff item
 that implies a decision (Handoff = list; ADR = context / decision / consequences).
 
-Last updated: 2026-12-09 (ADR-100 bridge resolve on MR merge)
+Last updated: 2026-12-15 (ADR-104 GitLab rhlw-seed repo)
 
 ## Where the pieces live
 
@@ -17,13 +17,46 @@ Last updated: 2026-12-09 (ADR-100 bridge resolve on MR merge)
 | Helm charts, Showroom content, dashboard | this repo (`rhpds/lightwell-workshop`), pushes straight to `main` |
 | Catalog item `lb1815-lightwell-tenant` | `rhpds/agnosticv`, `rh1-2027/` — via PR |
 | OpenCode agent prompts, EDA rulebooks, AAP playbooks | `rhpds/lw-sdlc-opencode` — via PR |
-| Acme sample apps (3) | `redhat-ads-tech/{wire-transfer-svc,benefits-mgmt-app,report-generator-app}` |
+| Acme sample apps (6) | `redhat-ads-tech/{wire-transfer-svc,benefits-mgmt-app,report-generator-app,wire-transfer-audit,wire-transfer-notify,wire-transfer-compliance}` |
+| Lightwell remediation seed | `redhat-ads-tech/lb1815-lw-seed` → per-tenant GitLab `rhlw-seed` (public) |
 | Acme deployment manifests | `redhat-ads-tech/acme-deployment` — Helm chart for Argo CD app-of-apps |
 | Tekton remediation operator helper + docs | this repo — [`remediation-helper/`](remediation-helper/) (scripts + [`docs/`](remediation-helper/docs/)) |
 | Tekton remediation pipeline stages | this repo — [`PIPELINE-FLOW.md`](PIPELINE-FLOW.md) (intake ≠ app; three pipelines) |
 | PR failure adapt-plan (plan issue → `/approve-plan` on issue → push onto Renovate MR; Dev Spaces on re-fail) | OpenSpec [`openspec/changes/build-failure-adapt-plan/`](openspec/changes/build-failure-adapt-plan/) · [ADR-070](ADR.md#adr-070--build-pull-request-failure-adapt-plan-junction) · [ADR-082](ADR.md#adr-082--one-mr-adapt-plan-approve-on-issue) · [ADR-072](ADR.md#adr-072--dev-spaces-on-adapt-plan-re-failure) · E2E `qa-automation/test-adapt-plan-flow.sh` · agent/runner in `rhpds/lw-sdlc-opencode` |
 
 ## Recently done
+
+- **GitLab rhlw-seed repo for remediation fixtures (15 Dec, ADR-104).**
+  Per-tenant public `rhlw-seed` project seeded from
+  `redhat-ads-tech/lb1815-lw-seed` (main). `publish-remediation.sh` now
+  tries the GitLab repo first (Maven layout) before local fixtures or
+  restamp. When the seed version exists, uploads **all** artifacts to
+  Nexus (jar, pom, sources, javadoc, SBOM, provenance, GPG signatures,
+  checksums, maven-metadata.xml) — preserving the real Lightwell POM and
+  `.asc` signatures. Falls back to generated POM + restamp when the
+  version is not in the seed repo. `fetch_showroom_fixture()` removed.
+  Source URL configurable via `rhlwSeed.repoURL` / `rhlwSeed.sourceRef`.
+  → [ADR-104](ADR.md#adr-104--gitlab-rhlw-seed-repo-for-remediation-fixtures)
+
+- **Pipeline-level results for PipelineRun attestations (14 Dec,
+  ADR-103).** Added `IMAGE_URL` and `IMAGE_DIGEST` as pipeline results
+  in `build-push-to-main.yaml` across all 6 Acme app repos. Chains now
+  stores the PipelineRun attestation as an OCI referrer alongside the
+  image — 3 referrers per image (TaskRun provenance, PipelineRun
+  provenance, cosign signature). Verified with `cosign verify-attestation`
+  on all 6 apps. Changes applied to both upstream GitHub repos and
+  tenant GitLab (qb2p8).
+  → [ADR-103](ADR.md#adr-103--pipeline-level-results-for-pipelinerun-attestation-storage)
+
+- **OCI 1.1 referrers and operator-managed Chains audience (14 Dec,
+  ADR-102).** Switched Chains from legacy `.sig`/`.att` tags to
+  `sigstore-bundle` (OCI 1.1 Referrers API). Replaced fragile
+  InstallerSet Python patching with operator-managed
+  `options.deployments` block in TektonConfig CR. Linked
+  `nexus-push-credentials` to `pipeline` SA for Chains registry auth.
+  Verified: `cosign tree` shows referrers; `cosign verify-attestation`
+  passes against cluster TUF root. Amends ADR-017.
+  → [ADR-102](ADR.md#adr-102--oci-11-referrers-and-operator-managed-chains-audience)
 
 - **PAUSED 11 Dec — MLflow is not currently wanted.** The work below is
   **still deployed and running** on `v2-main`: RHOAI (operator,
@@ -858,10 +891,11 @@ Orchestrator → MR Verifier, ~90s from trigger to MR.
   multi-PVC support and configures Chains to use TAS Fulcio/Rekor with the
   cluster Kubernetes OIDC issuer. TAS namespace is now `trusted-artifact-signer`
   (was `lightwell-tas`). Keycloak OIDC client `trusted-artifact-signer` is
-  created by the `rhtas-keycloak-setup` Sync Job. If signing is broken: check
-  the `tektonconfig-patch` Job logs in `openshift-pipelines` — the Job now logs
-  a WARNING if the Chains InstallerSet audience patch did not apply.
-  → [ADR-017](ADR.md#adr-017--keyless-signing-via-tas--tekton-chains)
+  created by the `rhtas-keycloak-setup` Sync Job. **Amended by ADR-102:**
+  InstallerSet patching replaced with operator-managed audience config;
+  attestations now stored as OCI 1.1 referrers (`sigstore-bundle`).
+  → [ADR-017](ADR.md#adr-017--keyless-signing-via-tas--tekton-chains),
+  [ADR-102](ADR.md#adr-102--oci-11-referrers-and-operator-managed-chains-audience)
 
 ## Next up
 

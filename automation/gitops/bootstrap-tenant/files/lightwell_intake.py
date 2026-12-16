@@ -165,7 +165,9 @@ def _pr_body(
     The risk class is already known from the application policy, so it is
     written literally.
     """
-    risk = risk_class or "NONE"
+    risk_raw = risk_class or "NONE"
+    risk_icons = {"HIGH": "🔴 HIGH", "CRITICAL": "🔴 CRITICAL", "LOW": "🟢 LOW", "NONE": "⚪ NONE"}
+    risk = risk_icons.get(risk_raw.upper(), risk_raw)
     recorded = approval or "unspecified"
     merge = (
         "GitLab merges the request once the pipeline succeeds (risk class LOW)."
@@ -221,6 +223,7 @@ def renovate_job(
     config = {
         "onboarding": False,
         "requireConfig": "optional",
+        "fetchChangeLogs": "off",
         "branchConcurrentLimit": 0,
         "prConcurrentLimit": 0,
         "prHourlyLimit": 0,

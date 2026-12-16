@@ -304,7 +304,7 @@ apps:
   # Off: one Application acme-apps-<guid> deploys every app (PROD only). On: acme-deployment's main
   # stays the source; a push to it renders each app and environment into its own branch
   # (environment/<app>/<env>), QA is promoted once rendered; PROD, once QA is healthy and Conforma
-  # passed, by a person merging the promotion merge request (every app, ADR-103). Each app runs as
+  # passed, by a person merging the promotion merge request (every app, ADR-106). Each app runs as
   # <app>-qa and <app>-prod in user-<guid>-app.
   promotion:
     enabled: true
