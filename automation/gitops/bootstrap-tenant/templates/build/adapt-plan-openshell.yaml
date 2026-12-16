@@ -3,7 +3,7 @@
 adapt-plan with its agent in an OpenShell sandbox (sdlc.adaptPlan.runtime: openshell; the gateway
 comes from bootstrap-infra openshell.enabled). Same name, params, task and agent as the Agent
 Sandbox variant (adapt-plan-pipeline.yaml), started by the same triggers. What changes:
-- strict policy (ConfigMap openshell-adapt-policy, files/openshell/policy.yaml): deny by default;
+- strict policy (ConfigMap openshell-adapt-policy-<hash>, files/openshell/policy.yaml): deny by default;
   files: /sandbox, /tmp writable, the image read-only; network: the providers' endpoints (GitLab on
   the tenant's group, the model, TPA read-only) and the policy's (Maven mirror, telemetry);
 - no secret in the sandbox: GitLab (the remIQ agent's token, never root's), the model key and the TPA
@@ -34,18 +34,21 @@ Job openshell-tenant-setup gives the tenant its workspace, members, profiles and
   "${TPA_HOST}" (index (splitList ":" (urlParse (include "bootstrap-tenant.tpaUrl" .)).host) 0)
   "${KC_HOST}" (index (splitList ":" $kc.host) 0)
   "${KC_TOKEN_PATH}" (printf "%s/realms/%s/protocol/openid-connect/token" (trimSuffix "/" $kc.path) .Values.keycloak.realm) }}
+{{- $policy := .Files.Get "files/openshell/policy.yaml" }}
+{{- range $k, $v := $vars }}{{ $policy = replace $k (toString $v) $policy }}{{ end }}
+{{- $helpers := print (.Files.Get "files/openshell/transcript.py") (.Files.Get "files/openshell/agent-stream.py") (.Files.Get "files/openshell/resume.sh") }}
+{{- /* named by its content: the tenant app ignores ConfigMap data, so an edit needs a new name */}}
+{{- $policyCM := printf "openshell-adapt-policy-%s" (print $policy $helpers | sha256sum | trunc 8) }}
 # the agent's sandbox policy and the helper scripts the Pipeline uploads into the sandbox
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: openshell-adapt-policy
+  name: {{ $policyCM }}
   namespace: build-{{ $guid }}
   annotations:
     argocd.argoproj.io/sync-wave: "2"
 data:
   policy.yaml: |
-{{- $policy := .Files.Get "files/openshell/policy.yaml" }}
-{{- range $k, $v := $vars }}{{ $policy = replace $k (toString $v) $policy }}{{ end }}
 {{ $policy | indent 4 }}
   transcript.py: |
 {{ .Files.Get "files/openshell/transcript.py" | indent 4 }}
@@ -112,7 +115,7 @@ spec:
           - {name: resume, type: string}
         volumes:
           - {name: ca, configMap: {name: openshell-ca}}
-          - {name: policy, configMap: {name: openshell-adapt-policy}}
+          - {name: policy, configMap: {name: {{ $policyCM }}}}
         steps:
           - name: openshell-sandbox
             image: "{{ $cli }}"
@@ -122,7 +125,7 @@ spec:
             env:
               - {name: SDLC_NS, value: "{{ include "bootstrap-tenant.sdlcNamespace" . }}"}
               - {name: TENANT, value: "{{ $guid }}"}
-              # the agent's policy (openshell-adapt-policy) is rendered from these same values
+              # the agent's policy (openshell-adapt-policy-<hash>) is rendered from these same values
               - {name: OPENCODE_IMAGE, value: "{{ include "bootstrap-tenant.opencodeImage" . }}"}
               - {name: MAVEN_MIRROR, value: "{{ $maven }}"}
               - {name: TELEMETRY, value: "{{ .Values.sdlc.tracing.endpoint }}"}

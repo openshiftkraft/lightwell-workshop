@@ -5,6 +5,11 @@ then done or failed, with a short excerpt of its output), and when the session g
 
 Runs next to the agent inside the sandbox, on loopback only: it ends when its parent (the agent's
 script) ends. Usage: agent-stream.py [base-url] [prefix]
+
+The stream only carries what happens after it connects, and the server may answer it late (the first
+prompt is often sent before): each time it connects, the messages of the sessions so far are read
+first (GET /session, /session/{id}/message), those from before this script started skipped (a resumed
+session's history), each line timed by its message.
 """
 import base64
 import json
@@ -17,10 +22,12 @@ BASE = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("OPENCODE_BASE_URL",
 PREFIX = sys.argv[2] if len(sys.argv) > 2 else "AGENT "
 MAX_TEXT, MAX_OUT = 2000, 600
 PARENT = os.getppid()
+START_MS = int(time.time() * 1000) - 5000  # older messages belong to a resumed session's history
+AT = None  # the time to print instead of now (a message read after the fact)
 
 
 def emit(kind, text, **extra):
-    line = {"at": time.strftime("%H:%M:%S", time.gmtime()), "kind": kind, "text": text}
+    line = {"at": AT or time.strftime("%H:%M:%S", time.gmtime()), "kind": kind, "text": text}
     line.update({k: v for k, v in extra.items() if v not in (None, "")})
     sys.stdout.write(PREFIX + json.dumps(line, ensure_ascii=False) + "\n")
     sys.stdout.flush()
@@ -98,6 +105,42 @@ def handle(e):
         emit("error", cut(str((err.get("data") or {}).get("message") or err.get("name") or err), MAX_OUT))
 
 
+def get(path, headers):
+    h = {k: v for k, v in headers.items() if k != "Accept"}
+    with urllib.request.urlopen(urllib.request.Request(BASE + path, headers=h), timeout=10) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def backfill(headers):
+    """Print what the sessions said before the stream connected (each part once: said/tools)."""
+    global AT
+    try:
+        sessions = get("/session", headers)
+    except Exception:
+        return
+    for s in sessions if isinstance(sessions, list) else []:
+        if ((s.get("time") or {}).get("updated") or 0) < START_MS:
+            continue
+        try:
+            msgs = get("/session/%s/message" % s.get("id"), headers)
+        except Exception:
+            continue
+        for m in msgs if isinstance(msgs, list) else []:
+            info, parts = m.get("info") or {}, m.get("parts") or []
+            created = (info.get("time") or {}).get("created") or 0
+            if created < START_MS:  # history: never print it, nor its later updates
+                said.update(p.get("id") for p in parts)
+                tools.update({p.get("id"): (p.get("state") or {}).get("status") for p in parts if p.get("type") == "tool"})
+                continue
+            AT = time.strftime("%H:%M:%S", time.gmtime(created / 1000))
+            try:
+                handle({"type": "message.updated", "properties": {"info": info}})
+                for part in parts:
+                    handle({"type": "message.part.updated", "properties": {"part": part}})
+            finally:
+                AT = None
+
+
 def alive():
     return os.getppid() == PARENT
 
@@ -110,6 +153,7 @@ def main():
     while alive():
         try:
             with urllib.request.urlopen(urllib.request.Request(BASE + "/event", headers=headers), timeout=60) as r:
+                backfill(headers)  # what was said before this connection
                 for raw in r:
                     if not alive():
                         return
