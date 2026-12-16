@@ -8,7 +8,7 @@ same change.
 - **HANDOFF.md** — short operational list (what’s done / next / gotchas).
 - **ADR.md** — why we chose it (context, decision, consequences).
 
-Last synced with HANDOFF: 2026-12-08 (ADR-098 one-shot Renovate Job)
+Last synced with HANDOFF: 2026-12-15 (ADR-104 GitLab rhlw-seed repo)
 
 ---
 
@@ -1210,3 +1210,33 @@ Copy and fill for each new decision:
 | **Context** | The intake created a `RenovateJob` CR (operator-managed CronJob) for each affected app. This required waiting up to 5 minutes for the next cron tick, and the bridge had to poll GitLab for the MR and then delete the CR. The operator dependency added complexity. |
 | **Decision** | `renovate_job()` returns a `batch/v1 Job` with the same Renovate image and config. `ttlSecondsAfterFinished: 300` auto-cleans. `kube_apply_renovate_job()` uses the Jobs API (delete-then-create since Jobs are immutable). Bridge no longer deletes `RenovateJob` CRs — dead code removed. RBAC: `create`/`delete` added to `batch/jobs` in `renovatejob-manager` Role. Secret key: `RENOVATE_TOKEN` (not `token`). |
 | **Consequences** | MR opens within seconds (no cron wait). No operator dependency for intake path. Module 2's cron RenovateJob still uses the operator (for the Renovate UI demo). The bridge's `scan_open_mrs_kill_renovate` is now tracking-only. |
+
+## ADR-102 — OCI 1.1 referrers and operator-managed Chains audience
+
+| Field | Content |
+|-------|---------|
+| **Date** | 2026-12-14 |
+| **Title** | Switch Tekton Chains to sigstore-bundle format with operator-managed projected SA token |
+| **Context** | Chains stored attestations under legacy `.sig`/`.att` tags alongside the image. The InstallerSet audience patch (Python scripts in `tektonconfig-patch-job.yaml`) raced with operator reconciliation and was fragile. Pipelines 1.24 ships Chains v0.29.x with `storage.oci.encoding-format: sigstore-bundle` support, and Nexus 3.94+ (cluster runs 3.96.4) supports the OCI 1.1 Referrers API natively. Conforma's `ec.oci.image_referrers` Rego builtin landed in RHTAS `stable-v1.4`, removing the last blocker. |
+| **Decision** | (1) Add `storage.oci.encoding-format: sigstore-bundle` to the Chains TektonConfig CR patch. (2) Replace InstallerSet patching with the `options.deployments.tekton-chains-controller` block in the TektonConfig CR — the operator manages the projected SA token volume (audience `trusted-artifact-signer`, 600s expiry) directly. (3) Remove `tektoninstallersets` get/list/update from the patch Job's ClusterRole. (4) Link `nexus-push-credentials` to the `pipeline` SA in each `build-{guid}` namespace (`secrets-job.yaml`) so Chains can authenticate when pushing attestations as OCI referrers to tenant Nexus. (5) Grant `build-setup` SA get/update/patch on the `pipeline` SA for the linking step. |
+| **Consequences** | Attestations are stored as OCI 1.1 referrers — discoverable by Conforma via `ec.oci.image_referrers` without tag-based fallback. No more InstallerSet race. `cosign tree` shows referrers; `cosign verify-attestation --type=slsaprovenance` validates against the cluster TUF root. Existing legacy `.att`/`.sig` attestations from prior builds are unaffected (still readable). The `nexus-push-credentials` link is idempotent — re-running the secrets job does not duplicate. Amends [ADR-017](#adr-017--keyless-signing-via-tas--tekton-chains). |
+
+## ADR-103 — Pipeline-level results for PipelineRun attestation storage
+
+| Field | Content |
+|-------|---------|
+| **Date** | 2026-12-14 |
+| **Title** | Propagate IMAGE_URL and IMAGE_DIGEST as pipeline results so Chains stores PipelineRun attestations as OCI referrers |
+| **Context** | Chains stores attestations as OCI referrers only when it can discover an image subject. For TaskRuns, `buildah` emits `IMAGE_URL` + `IMAGE_DIGEST` results — the `build-image` task attestation was stored correctly. But the PipelineRun attestation had no image subject because those results were not propagated to the pipeline level, so Chains wrote it only as an ephemeral annotation on the PipelineRun object. The PipelineRun attestation contains the full SLSA provenance for all tasks — exactly what Conforma policies need to verify that specific tasks ran and produced expected outputs. |
+| **Decision** | Add `results` to the `pipelineSpec` in `build-push-to-main.yaml` across all 6 Acme app repos: `IMAGE_URL: $(tasks.build-image.results.IMAGE_URL)` and `IMAGE_DIGEST: $(tasks.build-image.results.IMAGE_DIGEST)`. `build-pull-request.yaml` is unchanged (no image build). |
+| **Consequences** | Each image now has 3 OCI referrers: TaskRun SLSA provenance, PipelineRun SLSA provenance, and cosign signature. Conforma can discover and evaluate the PipelineRun attestation via `ec.oci.image_referrers`, verifying the full build pipeline (all 6 tasks) in a single policy evaluation. Verified on all 6 apps with `cosign verify-attestation --type=slsaprovenance`. |
+
+## ADR-104 — GitLab rhlw-seed repo for remediation fixtures
+
+| Field | Content |
+|-------|---------|
+| **Date** | 2026-12-15 |
+| **Title** | Seed a public `rhlw-seed` repo per tenant for remediation JAR fixtures |
+| **Context** | `publish-remediation.sh` resolved remediation JARs from local `fixtures/` directories, Showroom `_attachments/`, or `.m2` cache. The `curl \| bash` path (lab terminal) relied on Showroom serving the fixture, coupling content delivery to the lab guide infrastructure. The remediation seed data lives in `redhat-ads-tech/lb1815-lw-seed` on GitHub, which follows Maven repository layout (`{groupPath}/{artifactId}/{version}/{artifactId}-{version}.jar`). |
+| **Decision** | (1) Add `rhlw-seed` as a per-tenant public GitLab project, seeded by `create-gitlab-tenant` from `rhlwSeed.repoURL` / `rhlwSeed.sourceRef` (configurable in `bootstrap-tenant/values.yaml`). Uses the existing `seed_app` function with `visibility: public`, `merge_gate: false`, outside the `appSeeds` range loop (no label priorities or adapt-plan webhooks). (2) `publish-remediation.sh` tries the tenant's GitLab `rhlw-seed` repo as priority #2 (after `REMEDIATED_JAR` env var, before local fixtures) using the raw file API. When the version directory exists in the seed repo, the script downloads and uploads **all** artifacts (jar, pom, sources, javadoc, SBOM, provenance, GPG signatures, checksums, maven-metadata.xml) to Nexus as-is — no generated POM, no restamp. This preserves the real Lightwell POM (with full dependencies and license), `.asc` signatures (used by the binary integrity MR check), and `.cyclonedx.json` / `.provenance.sigstore.json`. When the version is not in the seed repo, the script falls back to its previous behaviour (generated minimal POM with upstream license walk, restamped JAR, single-version metadata). (3) Remove `fetch_showroom_fixture()` — replaced by GitLab lookup. (4) Move `APPS_DOMAIN` derivation earlier (needed for GitLab host construction), remove duplicate in Part 2. |
+| **Consequences** | Fixture resolution no longer depends on Showroom pods or local file paths. The GitLab repo is public (anonymous read), so no authentication is needed. The `rhlw-seed` repo is not in the `appSeeds` list — it has no policy, no webhooks, no label priorities. Adding new remediation fixtures means pushing to `redhat-ads-tech/lb1815-lw-seed` on GitHub; existing tenants pick up new content on their next provisioning (seed is idempotent — skips if commits exist). The full-seed path uploads all files from the GitLab version directory, so the generated POM no longer overwrites the real Lightwell POM and the maven-metadata.xml lists all versions instead of just the current one. |
