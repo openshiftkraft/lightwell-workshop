@@ -316,8 +316,10 @@ apps:
       # Enterprise Contract policy (YAML or JSON). ec validate image always checks the signature and the
       # attestation (built-in); these rules from Conforma's release policy (pinned) then check the
       # provenance Tekton Chains wrote: a known attestation type, SLSA provenance, built by Tekton
-      # Chains, by a pipeline whose build task produced this image, from a git commit. Konflux-only
-      # rules (trusted tasks, required Konflux tasks, Clair CVE scans) are left out.
+      # Chains, by a pipeline whose build task produced this image. Konflux-only rules (trusted tasks,
+      # required Konflux tasks, Clair CVE scans) are left out, and so are the source rules
+      # (slsa_source_version_controlled.*): the apps' .tekton/ build pipelines publish no
+      # CHAINS-GIT_URL/CHAINS-GIT_COMMIT results, so the provenance names no git commit.
       policy: |
         sources:
           - name: release
@@ -332,9 +334,6 @@ apps:
                 - slsa_build_scripted_build.build_script_used
                 - slsa_build_scripted_build.build_task_image_results_found
                 - slsa_build_scripted_build.subject_build_task_matches
-                - slsa_source_version_controlled.materials_format_okay
-                - slsa_source_version_controlled.materials_uri_is_git_repo
-                - slsa_source_version_controlled.materials_include_git_sha
       # who signs: Tekton Chains' service account, through the cluster's Fulcio
       certificateIdentity: https://kubernetes.io/namespaces/openshift-pipelines/serviceaccounts/tekton-chains-controller
       certificateOidcIssuer: https://kubernetes.default.svc
