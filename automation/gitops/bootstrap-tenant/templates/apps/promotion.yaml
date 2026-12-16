@@ -4,7 +4,10 @@ QA then PROD for each app (gitlab.appSeeds), promoted by GitOps Promoter. The hy
 (hydration.yaml) renders acme-deployment's main into environment/<app>/<env>-next; the Promoter
 merges it into environment/<app>/<env> (QA by itself, PROD always by a person, who merges PROD's
 promotion merge request) and Argo CD deploys each environment branch into user-<guid>-app.
-Wave 4: after promotion-setup (wave 3), which makes the Promoter's GitLab access and the branches.
+Wave 4: the Argo CD apps, after promotion-setup (wave 3), which makes the Promoter's GitLab access and
+the branches. Wave 7, last: the PromotionStrategy and its ArgoCDCommitStatus. Argo CD reads a
+PromotionStrategy as Progressing while a promotion waits (PROD waits for a person), and waits for a
+wave to be healthy before the next one: in the last wave, the sync ends without waiting for it.
 */ -}}
 {{- $guid := .Values.guid }}
 {{- $repo := printf "%s/%s/acme-deployment.git" (include "bootstrap-tenant.gitlabHost" .) (include "bootstrap-tenant.gitlabGroup" .) }}
@@ -19,7 +22,7 @@ metadata:
   name: {{ $app }}
   namespace: build-{{ $guid }}
   annotations:
-    argocd.argoproj.io/sync-wave: "4"
+    argocd.argoproj.io/sync-wave: "7"
 spec:
   gitRepositoryRef: {name: acme-deployment}
   # an environment is promoted from once it runs healthy
@@ -46,7 +49,7 @@ metadata:
   name: {{ $app }}
   namespace: build-{{ $guid }}
   annotations:
-    argocd.argoproj.io/sync-wave: "4"
+    argocd.argoproj.io/sync-wave: "7"
 spec:
   key: argocd-health
   promotionStrategyRef: {name: {{ $app }}}
