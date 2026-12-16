@@ -692,8 +692,10 @@ echo "  (GHSA/OSV enrichment + curated sinks when known)"
 echo ""
 
 # Detect terminal width via /dev/tty — works even in curl|bash where
-# stdin is a pipe and tput/stty on stdin return the default 80.
-TERM_WIDTH=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+# stdin is a pipe and tput/stty on stdin return the default 80. Without a
+# terminal (a pipeline task) opening /dev/tty fails: under set -e that must
+# not end the script, so the width falls back to the default below.
+TERM_WIDTH=$( (stty size </dev/tty) 2>/dev/null | awk '{print $2}' ) || true
 if [ -z "${TERM_WIDTH}" ] || [ "${TERM_WIDTH}" -lt 40 ] 2>/dev/null; then
   TERM_WIDTH=160
 fi
