@@ -138,6 +138,19 @@ def automerges(risk_class: str) -> bool:
     return (risk_class or "").strip().upper() == "LOW"
 
 
+def _automerge_wait(risk_class: str) -> list[dict]:
+    """How long Renovate waits for the request's pipeline before setting GitLab's auto-merge, which
+    GitLab refuses until a pipeline runs. Its default (5 checks, 250 ms x attempt^2) gives up after
+    ~14 s, before Pipelines as Code has started build-pull-request (about a minute after the request
+    opens): 10 checks of 1 s x attempt^2 wait up to ~6 min, and stop as soon as it runs."""
+    if not automerges(risk_class):
+        return []
+    return [
+        {"name": "RENOVATE_X_GITLAB_AUTO_MERGEABLE_CHECK_ATTEMPS", "value": "10"},
+        {"name": "RENOVATE_X_GITLAB_MERGE_REQUEST_DELAY", "value": "1000"},
+    ]
+
+
 def _pr_body(
     risk_class: str,
     approval: str,
@@ -288,6 +301,7 @@ def renovate_job(
                                 },
                                 {"name": "RENOVATE_CONFIG", "value": encoded},
                                 {"name": "LOG_LEVEL", "value": "info"},
+                                *_automerge_wait(risk_class),
                             ],
                         }
                     ],

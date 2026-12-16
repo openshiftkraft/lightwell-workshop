@@ -79,8 +79,10 @@ class AutomergeTest(unittest.TestCase):
             gav="org.apache.commons:commons-text:1.9.rhlw-00002",
             risk_class=risk,
         )
-        env = job["spec"]["template"]["spec"]["containers"][0]["env"]
-        return json.loads(next(e["value"] for e in env if e["name"] == "RENOVATE_CONFIG"))
+        env = {e["name"]: e.get("value") for e in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+        cfg = json.loads(env["RENOVATE_CONFIG"])
+        cfg["_env"] = env
+        return cfg
 
     def test_low_risk_merges_once_the_pipeline_succeeds(self):
         cfg = self.config("low")
@@ -88,11 +90,15 @@ class AutomergeTest(unittest.TestCase):
         self.assertEqual(cfg["automergeType"], "pr")
         self.assertTrue(cfg["platformAutomerge"])
         self.assertIn("GitLab merges the request", cfg["prBodyNotes"][0])
+        # waits for build-pull-request to run before setting GitLab's auto-merge
+        self.assertEqual(cfg["_env"]["RENOVATE_X_GITLAB_AUTO_MERGEABLE_CHECK_ATTEMPS"], "10")
+        self.assertEqual(cfg["_env"]["RENOVATE_X_GITLAB_MERGE_REQUEST_DELAY"], "1000")
 
     def test_other_risk_classes_wait_for_a_person(self):
         for risk in ("HIGH", "MEDIUM", ""):
             cfg = self.config(risk)
             self.assertNotIn("automerge", cfg)
+            self.assertNotIn("RENOVATE_X_GITLAB_AUTO_MERGEABLE_CHECK_ATTEMPS", cfg["_env"])
             self.assertIn("A person merges the request.", cfg["prBodyNotes"][0])
 
 
