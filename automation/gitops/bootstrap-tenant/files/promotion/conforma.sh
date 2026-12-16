@@ -70,7 +70,7 @@ while read -r p; do
   if /work/ec validate image --image "$image" --policy /work/policy.yaml \
       --certificate-identity "$CERT_IDENTITY" --certificate-oidc-issuer "$CERT_ISSUER" \
       --rekor-url "http://rekor-server.$rhtas" \
-      --output text; then
+      --show-successes --output text; then
     status "$app" "$sha" success "Conforma: signed by Tekton Chains, attestation verified" "$build"
   else
     status "$app" "$sha" failure "Conforma: $app's image fails the policy (see the run)" "$build"
