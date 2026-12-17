@@ -1,5 +1,5 @@
-# Turns the Promoter on (its controller, webhook receiver and Argo CD UI extension) and sets how
-# often it reconciles. A Job: the ArgoCD instance and the Promoter's configuration belong to the
+# Turns the Promoter on (its controller, webhook receiver and Argo CD UI extension), gives its API
+# server a certificate and sets how often it reconciles. A Job: the ArgoCD instance and the Promoter's configuration belong to the
 # GitOps operator, they are patched, not owned.
 apiVersion: v1
 kind: ServiceAccount
@@ -24,6 +24,22 @@ rules:
   - apiGroups: [promoter.argoproj.io]
     resources: [controllerconfigurations]
     verbs: [get, list, patch]
+  # the API server's certificate: its Service annotated for the service CA, the CA copied to a Secret
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: [{{ .Values.argocd.apiserver.service }}]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openshift-service-ca.crt]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ .Values.argocd.apiserver.certSecret }}, {{ .Values.argocd.apiserver.caSecret }}]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -59,6 +75,9 @@ spec:
             - {name: REQUEUE, value: {{ .Values.requeueDuration | quote }}}
             - name: CONTROLLER
               value: {{ .Values.argocd.controllerResources | toJson | quote }}
+            - {name: APISERVER, value: {{ .Values.argocd.apiserver.service | quote }}}
+            - {name: CERT, value: {{ .Values.argocd.apiserver.certSecret | quote }}}
+            - {name: CA, value: {{ .Values.argocd.apiserver.caSecret | quote }}}
           command:
             - /bin/bash
             - -c
@@ -68,6 +87,27 @@ spec:
                 {\"spec\": {\"promoter\": {\"enabled\": true, \"argoCDUIExtensionEnabled\": true, \"webhook\": {\"enabled\": true}},
                            \"controller\": {\"resources\": $CONTROLLER}}}"
               echo "promoter enabled on argocd/$INSTANCE"
+              # its API server's certificate: the service CA signs one for its Service, and the
+              # APIService trusts that CA (copied to a Secret, refreshed on every run)
+              for _ in $(seq 1 60); do
+                oc get service "$APISERVER" -n "$NS" >/dev/null 2>&1 && break
+                sleep 10
+              done
+              oc annotate service "$APISERVER" -n "$NS" --overwrite \
+                service.beta.openshift.io/serving-cert-secret-name="$CERT"
+              for _ in $(seq 1 30); do
+                oc get secret "$CERT" -n "$NS" >/dev/null 2>&1 && break
+                sleep 5
+              done
+              oc get configmap openshift-service-ca.crt -n "$NS" -o jsonpath='{.data.service-ca\.crt}' > /tmp/ca.crt
+              if oc get secret "$CA" -n "$NS" >/dev/null 2>&1; then
+                oc patch secret "$CA" -n "$NS" --type merge -p "{\"data\": {\"ca.crt\": \"$(base64 -w0 /tmp/ca.crt)\"}}"
+              else
+                oc create secret generic "$CA" -n "$NS" --from-file=ca.crt=/tmp/ca.crt
+              fi
+              oc patch argocd "$INSTANCE" -n "$NS" --type merge -p "
+                {\"spec\": {\"promoter\": {\"apiserver\": {\"tls\": {\"certSecretName\": \"$CERT\", \"caSecretName\": \"$CA\"}}}}}"
+              echo "promoter API server serves $CERT, trusted through $CA"
               # the operator makes the Promoter's configuration once the Promoter runs
               for _ in $(seq 1 60); do
                 oc get controllerconfiguration promoter-controller-configuration -n "$NS" >/dev/null 2>&1 && break

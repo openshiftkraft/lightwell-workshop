@@ -4,10 +4,18 @@ argocd:
   namespace: openshift-gitops
   instance: openshift-gitops
   # every app then has an Argo CD application per environment: the application controller
-  # gets more room
+  # gets more room (5 tenants, 87 apps: OOMKilled at 4 Gi and pinned at 2 CPU; at 8 Gi / 4 CPU,
+  # idle 0.8 CPU / 2.1 Gi, bursts ~3.9 CPU / >3 Gi when every tenant syncs)
   controllerResources:
-    limits: {cpu: "2", memory: 4Gi}
-    requests: {cpu: 250m, memory: 1Gi}
+    limits: {cpu: "4", memory: 8Gi}
+    requests: {cpu: "1", memory: 1Gi}
+  # the Promoter's aggregated API server (view.promoter.argoproj.io) gets no certificate from the
+  # operator: unserved, it breaks API discovery cluster-wide (Dev Spaces' operator and the
+  # DevWorkspace webhook crash on it). A serving certificate from OpenShift's service CA.
+  apiserver:
+    service: openshift-gitops-promoter-apiserver
+    certSecret: promoter-apiserver-tls
+    caSecret: promoter-apiserver-ca
 # how often the Promoter reconciles (its default, 5 min, makes a promotion wait; GitLab's webhooks
 # bring most changes sooner)
 requeueDuration: 30s
