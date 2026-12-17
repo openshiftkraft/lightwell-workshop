@@ -1,0 +1,36 @@
+{{- if .Values.enabled }}
+# Who may read the agents' traces on the console's Observe -> Traces (and EagleEye's "Traces"
+# links): the OpenShift Tempo gateway lets a caller read tenant <tenant> when its token can `get`
+# resource <tenant> named `traces` in api group tempo.grafana.com. Every logged-in user may: the
+# tenant is shared, so a user also sees the other users' agent traces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: lightwell-tempo-traces-read
+  labels:
+    app.kubernetes.io/part-of: lightwell-infra
+rules:
+  - apiGroups:
+      - tempo.grafana.com
+    resources:
+      - {{ .Values.otel.tenant | quote }}
+    resourceNames:
+      - traces
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: lightwell-tempo-traces-read
+  labels:
+    app.kubernetes.io/part-of: lightwell-infra
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: lightwell-tempo-traces-read
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:authenticated:oauth
+{{- end }}
