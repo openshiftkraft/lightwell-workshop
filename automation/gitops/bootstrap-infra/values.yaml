@@ -230,7 +230,5 @@ eagleeye:
   repoURL: https://github.com/openshiftkraft/eagleeye.git
   targetRevision: 0c60e59e648fc2aa05b3942a45bd98dca130e48d
   operatorInterval: 15s
-  # show the agent's OpenShell sandboxes and QA/PROD by GitOps Promoter: on with openshell.enabled
-  # and gitopsPromoter.enabled, or forced here
-  openshell: false
-  promotion: false
+  # shows the agent's OpenShell sandboxes and QA/PROD by GitOps Promoter when openshell.enabled and
+  # gitopsPromoter.enabled are on
