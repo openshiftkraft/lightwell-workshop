@@ -20,14 +20,20 @@ Job openshell-tenant-setup gives the tenant its workspace, members, profiles and
 {{- $cli := printf "image-registry.openshift-image-registry.svc:5000/%s/openshell-cli:%s" $os.namespace $os.version }}
 {{- $maven := printf "http://nexus.%s.svc.cluster.local:8081/repository/maven-public" (include "bootstrap-tenant.nexusNamespace" .) }}
 {{- $telemetry := urlParse .Values.sdlc.tracing.endpoint }}
+{{- /* the sandbox's proxy resolves names itself, without the pod's search domains: a Service's
+     short name (x.ns.svc) is not found (policy_dns_upstream_nxdomain), its full name is */}}
+{{- $telemetryHost := index (splitList ":" $telemetry.host) 0 }}
+{{- if hasSuffix ".svc" $telemetryHost }}{{ $telemetryHost = printf "%s.cluster.local" $telemetryHost }}{{ end }}
+{{- $telemetryPort := index (splitList ":" $telemetry.host) 1 }}
+{{- $telemetryURL := printf "%s://%s:%s%s" $telemetry.scheme $telemetryHost $telemetryPort $telemetry.path }}
 {{- $kc := urlParse (include "bootstrap-tenant.keycloakUrl" .) }}
 {{- $vars := dict
   "${TENANT}" $guid
   "${ENFORCEMENT}" $os.enforcement
   "${MAVEN_HOST}" (printf "nexus.%s.svc.cluster.local" (include "bootstrap-tenant.nexusNamespace" .))
   "${MAVEN_PORT}" "8081"
-  "${TELEMETRY_HOST}" (index (splitList ":" $telemetry.host) 0)
-  "${TELEMETRY_PORT}" (index (splitList ":" $telemetry.host) 1)
+  "${TELEMETRY_HOST}" $telemetryHost
+  "${TELEMETRY_PORT}" $telemetryPort
   "${GITLAB_HOST}" (printf "gitlab-%s.%s" .Values.gitlab.namespace .Values.deployer.domain)
   "${GITLAB_GROUP}" (include "bootstrap-tenant.gitlabGroup" .)
   "${LLM_HOST}" (index (splitList ":" (urlParse .Values.sdlc.llm.baseUrl).host) 0)
@@ -128,7 +134,7 @@ spec:
               # the agent's policy (openshell-adapt-policy-<hash>) is rendered from these same values
               - {name: OPENCODE_IMAGE, value: "{{ include "bootstrap-tenant.opencodeImage" . }}"}
               - {name: MAVEN_MIRROR, value: "{{ $maven }}"}
-              - {name: TELEMETRY, value: "{{ .Values.sdlc.tracing.endpoint }}"}
+              - {name: TELEMETRY, value: "{{ $telemetryURL }}"}
               - {name: DEVSPACES_WORKSPACE, value: "{{ include "bootstrap-tenant.devspacesWorkspaceName" . }}"}
               - {name: DEVSPACES_NS, value: "{{ include "bootstrap-tenant.devspacesNamespace" . }}"}
               - {name: TIMEOUT_SEC, value: {{ .Values.sdlc.adaptPlan.timeoutSec | quote }}}
