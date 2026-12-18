@@ -99,6 +99,7 @@ data:
               allow_local_requests_from_web_hooks_and_services: "true"
               auto_devops_enabled: "false"
               shared_runners_enabled: "false"
+              signup_enabled: "false"
             headers:
               PRIVATE-TOKEN: '{{ "{{" }} root_token {{ "}}" }}'
             validate_certs: false
