@@ -198,6 +198,12 @@ spec:
                   for app, tag in list(pending.items()):
                       live = f"environment/{app}/prod"
                       nxt = live + "-next"
+                      # done when PROD runs the build's image: GitLab may answer the merge call before it
+                      # has checked the MR (405) and merge it anyway
+                      if image_tag(live) == tag:
+                          print(f"  {app}: PROD runs {tag[:8]}")
+                          del pending[app]
+                          continue
                       head = ((call("GET", f"/repository/branches/{q(nxt)}") or {}).get("commit") or {}).get("id")
                       if not head or image_tag(nxt) != tag or not conforma_passed(app, head):
                           continue
@@ -207,8 +213,7 @@ spec:
                           "title": f"Promote {app} to PROD: first install ({tag[:8]})",
                           "description": "The first build's image, Conforma passed. Merged by seed-app-tags at install."})
                       if mr and call("PUT", f"/merge_requests/{mr['iid']}/merge?sha={head}") is not None:
-                          print(f"  {app}: merged !{mr['iid']}, PROD runs {tag[:8]}")
-                          del pending[app]
+                          print(f"  {app}: merged !{mr['iid']}")
                   if pending:
                       time.sleep(15)
               for app, tag in pending.items():
