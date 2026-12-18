@@ -1,0 +1,5 @@
+apiVersion: v2
+name: openshell
+description: OpenShell for the remediation agent's sandboxes - the CLI image, Keycloak identities, EagleEye's access
+type: application
+version: 0.1.0

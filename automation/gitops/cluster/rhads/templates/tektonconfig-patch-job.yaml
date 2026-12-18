@@ -122,8 +122,18 @@ spec:
               echo "Chains keyless signing configured (TektonConfig CR)"
 
               echo "Enabling Pipelines console plugin..."
-              oc patch console.operator.openshift.io cluster --type merge \
-                -p '{"spec":{"plugins":["odf-console","monitoring-plugin","networking-console-plugin","pipelines-console-plugin","gitops-plugin"]}}' 2>/dev/null || true
+              # Add the ones missing, keep the plugins other charts enabled (EagleEye...)
+              for p in odf-console monitoring-plugin networking-console-plugin pipelines-console-plugin gitops-plugin; do
+                current=$(oc get console.operator.openshift.io cluster -o jsonpath='{.spec.plugins}' 2>/dev/null || true)
+                if echo "$current" | grep -q "\"$p\""; then continue; fi
+                if [ -n "$current" ]; then
+                  oc patch console.operator.openshift.io cluster --type json \
+                    -p "[{\"op\":\"add\",\"path\":\"/spec/plugins/-\",\"value\":\"$p\"}]" 2>/dev/null || true
+                else
+                  oc patch console.operator.openshift.io cluster --type merge \
+                    -p "{\"spec\":{\"plugins\":[\"$p\"]}}" 2>/dev/null || true
+                fi
+              done
               echo "Console plugins enabled"
 
               # PaC GitLab/GitHub status links. Empty custom-console-* / tekton-dashboard-url

@@ -200,3 +200,35 @@ rhoai:
   tracing:
     enabled: true
     experimentName: lightwell-agents
+
+# GitOps Promoter (OpenShift GitOps 1.22+) on the default Argo CD instance. Needed by the tenants'
+# QA then PROD per app (bootstrap-tenant apps.promotion.enabled).
+gitopsPromoter:
+  enabled: true
+  requeueDuration: 30s
+
+# OpenShell (NVIDIA): sandboxes for the tenants' remediation agent, with a policy, an audit trail and
+# rules people approve. Where every tenant's remediation agent runs (bootstrap-tenant
+# sdlc.adaptPlan.runtime: openshell, the default).
+openshell:
+  enabled: true
+  namespace: openshell
+  keycloakRealm: sso
+  gateway:
+    repoURL: ghcr.io/nvidia/openshell
+    chart: helm-chart
+    version: 0.1.9
+  console:
+    repoURL: quay.io/ai-openshell/charts
+    chart: console
+    version: 0.1.6
+
+# EagleEye (github.com/openshiftkraft/eagleeye): CVE remediation views in the console. Its images
+# are built on the cluster from repoURL at targetRevision (a tag or commit: a new one rebuilds).
+eagleeye:
+  enabled: true
+  repoURL: https://github.com/openshiftkraft/eagleeye.git
+  targetRevision: 15af28a2e723300f5a67d972c4dd0f6caac2f0ec
+  operatorInterval: 15s
+  # shows the agent's OpenShell sandboxes and QA/PROD by GitOps Promoter when openshell.enabled and
+  # gitopsPromoter.enabled are on

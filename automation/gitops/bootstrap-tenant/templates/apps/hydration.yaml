@@ -1,0 +1,253 @@
+{{- if and .Values.apps.enabled .Values.apps.promotion.enabled }}
+{{- /*
+Hydration for GitOps Promoter: a push to acme-deployment's main runs hydrate-deployment, which
+renders each app it changed per environment into environment/<app>/<env>-next and, with
+conforma.enabled, checks the image PROD would run (files/promotion). promotion-setup-job.yaml makes
+what needs GitLab: the Promoter's token, its GitRepository, the first renders and the webhooks.
+*/ -}}
+{{- $guid := .Values.guid }}
+{{- $ns := printf "build-%s" $guid }}
+{{- $conforma := .Values.apps.promotion.conforma }}
+{{- $console := include "bootstrap-tenant.consoleUrl" . }}
+{{- /* named after their content: the tenant app ignores ConfigMap data (ignoreDifferences), so a
+changed script or policy is a new ConfigMap, which it syncs, and the Task follows the new name */ -}}
+{{- $scripts := printf "hydrate-deployment-scripts-%s" (printf "%s%s" (.Files.Get "files/promotion/hydrate.py") (.Files.Get "files/promotion/conforma.sh") | sha256sum | trunc 8) }}
+{{- $policy := printf "conforma-policy-%s" ($conforma.policy | toString | sha256sum | trunc 8) }}
+{{- if $conforma.enabled }}
+# the policy Conforma applies to PROD's images (linked from each verdict)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $policy }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+data:
+  policy.yaml: {{ $conforma.policy | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $scripts }}
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+data:
+  hydrate.py: |
+{{ .Files.Get "files/promotion/hydrate.py" | indent 4 }}
+  conforma.sh: |
+{{ .Files.Get "files/promotion/conforma.sh" | indent 4 }}
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: hydrate-deployment
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  params:
+    - {name: dry-sha, type: string, default: "", description: "commit of acme-deployment's main (empty: its head)"}
+    - {name: apps, type: string, default: "", description: "apps to render, space separated (empty: from the commit's title, else all)"}
+    - {name: target, type: string, default: "next", description: "next: environment/<app>/<env>-next, proposed by GitOps Promoter; live: environment/<app>/<env> itself (first setup)"}
+    - {name: run, type: string, default: "", description: "the PipelineRun (its logs are where Conforma's verdicts are explained)"}
+  volumes:
+    - {name: work, emptyDir: {}}
+    - {name: scripts, configMap: {name: {{ $scripts }}}}
+  stepTemplate:
+    image: {{ .Values.jobAnsibleImage }}
+    volumeMounts:
+      - {name: work, mountPath: /work}
+      - {name: scripts, mountPath: /scripts}
+    env:
+      - {name: GITLAB_URL, value: {{ include "bootstrap-tenant.gitlabHost" . | quote }}}
+      - {name: PROJECT, value: "{{ include "bootstrap-tenant.gitlabGroup" . }}/acme-deployment"}
+      - {name: GUID, value: {{ $guid | quote }}}
+      - {name: DOMAIN, value: {{ .Values.deployer.domain | quote }}}
+      - {name: DRY_SHA, value: $(params.dry-sha)}
+      - {name: APPS, value: $(params.apps)}
+      - {name: TARGET, value: $(params.target)}
+      - name: GITLAB_TOKEN
+        valueFrom: {secretKeyRef: {name: gitlab-pac-token, key: token}}
+  steps:
+    - name: fetch
+      script: |
+        #!/bin/sh
+        exec python3 /scripts/hydrate.py fetch
+    - name: render
+      script: |
+        #!/bin/sh
+        set -eu
+        for app in $(cat /work/apps); do
+          for env in qa prod; do
+            mkdir -p "/work/out/$app/$env"
+            helm template acme-apps /work/src --set guid="$GUID" --set domain="$DOMAIN" \
+              --set env="$env" --set only="$app" > "/work/out/$app/$env/all.yaml"
+          done
+        done
+    - name: commit
+      script: |
+        #!/bin/sh
+        exec python3 /scripts/hydrate.py commit
+    {{- if $conforma.enabled }}
+    - name: conforma
+      env:
+        - {name: NAMESPACE, value: {{ $ns }}}
+        - {name: CONSOLE_URL, value: {{ $console | quote }}}
+        - {name: RUN_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/tekton.dev~v1~PipelineRun/$(params.run)/logs"}
+        - {name: POLICY_URL, value: "{{ $console }}/k8s/ns/{{ $ns }}/configmaps/{{ $policy }}"}
+        - name: POLICY
+          valueFrom: {configMapKeyRef: {name: {{ $policy }}, key: policy.yaml}}
+        - {name: CERT_IDENTITY, value: {{ $conforma.certificateIdentity | quote }}}
+        - {name: CERT_ISSUER, value: {{ $conforma.certificateOidcIssuer | quote }}}
+        - {name: RHTAS_NAMESPACE, value: {{ $conforma.rhtasNamespace | quote }}}
+      script: |
+        #!/bin/sh
+        exec bash /scripts/conforma.sh
+    {{- end }}
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: hydrate-deployment
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  params:
+    - {name: dry-sha, type: string, default: ""}
+    - {name: apps, type: string, default: ""}
+    - {name: target, type: string, default: "next"}
+  tasks:
+    - name: hydrate
+      taskRef: {name: hydrate-deployment}
+      params:
+        - {name: dry-sha, value: $(params.dry-sha)}
+        - {name: apps, value: $(params.apps)}
+        - {name: target, value: $(params.target)}
+        - {name: run, value: $(context.pipelineRun.name)}
+{{- if $conforma.enabled }}
+---
+# the pipeline service account writes Conforma's verdicts (CommitStatus, key conforma)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hydrate-deployment-commit-status
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [promoter.argoproj.io]
+    resources: [commitstatuses]
+    verbs: [get, list, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hydrate-deployment-commit-status
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: hydrate-deployment-commit-status}
+subjects:
+  - {kind: ServiceAccount, name: pipeline, namespace: {{ $ns }}}
+{{- end }}
+---
+# a push to acme-deployment's main -> hydrate-deployment
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hydrate-deployment-el
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hydrate-deployment-el
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: tekton-triggers-eventlistener-roles}
+subjects:
+  - {kind: ServiceAccount, name: hydrate-deployment-el, namespace: {{ $ns }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hydrate-deployment-el-{{ $guid }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: tekton-triggers-eventlistener-clusterroles}
+subjects:
+  - {kind: ServiceAccount, name: hydrate-deployment-el, namespace: {{ $ns }}}
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: hydrate-deployment
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  params:
+    - {name: drySha}
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata: {generateName: hydrate-deployment-}
+      spec:
+        pipelineRef: {name: hydrate-deployment}
+        taskRunTemplate: {serviceAccountName: pipeline}
+        params:
+          - {name: dry-sha, value: $(tt.params.drySha)}
+---
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: hydrate-deployment
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  serviceAccountName: hydrate-deployment-el
+  triggers:
+    - name: main-push
+      interceptors:
+        - ref: {name: cel}
+          params:
+            - name: filter
+              value: "body.object_kind == 'push' && body.ref == 'refs/heads/main' && body.after != '0000000000000000000000000000000000000000'"
+      bindings:
+        - {name: drySha, value: $(body.after)}
+      template: {ref: hydrate-deployment}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: hydrate-deployment
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  host: hydrate-deployment-{{ $guid }}.{{ .Values.deployer.domain }}
+  to: {kind: Service, name: el-hydrate-deployment}
+  port: {targetPort: http-listener}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}
+---
+# GitOps Promoter reaches acme-deployment with a project access token (Secret gitops-promoter-gitlab,
+# made by promotion-setup-job.yaml, as is the GitRepository: it needs the project's id)
+apiVersion: promoter.argoproj.io/v1alpha1
+kind: ScmProvider
+metadata:
+  name: gitlab
+  namespace: {{ $ns }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  secretRef: {name: gitops-promoter-gitlab}
+  gitlab:
+    domain: {{ include "bootstrap-tenant.gitlabHost" . | trimPrefix "https://" | trimPrefix "http://" }}
+{{- end }}

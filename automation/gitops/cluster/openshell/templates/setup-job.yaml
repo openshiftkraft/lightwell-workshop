@@ -1,0 +1,184 @@
+# What OpenShell needs around its gateway and dashboard (Job openshell-setup, idempotent):
+# 1. the CLI image, built once per gateway version;
+# 2. Keycloak: roles openshell-admin/openshell-user, clients openshell-console (Secret console-oidc,
+#    the dashboard's) and openshell-eagleeye (Secret openshell-eagleeye: EagleEye and the tenants'
+#    setup act as Platform Admin);
+# 3. EagleEye's access to the gateway (Secret eagleeye-engine-openshell), once the gateway's CA exists.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.namespace }}
+data:
+  keycloak.py: |
+{{ .Files.Get "files/keycloak.py" | indent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, patch]
+  - apiGroups: [build.openshift.io]
+    resources: [buildconfigs/instantiate]
+    verbs: [create]
+  - apiGroups: [build.openshift.io]
+    resources: [builds, buildconfigs]
+    verbs: [get, list]
+  - apiGroups: [image.openshift.io]
+    resources: [imagestreamtags]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-setup}
+subjects:
+  - {kind: ServiceAccount, name: openshell-setup, namespace: {{ .Values.namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.keycloak.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [keycloak-initial-admin]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.keycloak.namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-setup}
+subjects:
+  - {kind: ServiceAccount, name: openshell-setup, namespace: {{ .Values.namespace }}}
+{{- if .Values.eagleeye.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.eagleeye.namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.eagleeye.namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-setup}
+subjects:
+  - {kind: ServiceAccount, name: openshell-setup, namespace: {{ .Values.namespace }}}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openshell-setup
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "1"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      serviceAccountName: openshell-setup
+      restartPolicy: OnFailure
+      volumes:
+        - {name: setup, configMap: {name: openshell-setup}}
+      containers:
+        - name: setup
+          image: {{ .Values.jobAnsibleImage }}
+          volumeMounts:
+            - {name: setup, mountPath: /setup}
+          env:
+            - {name: NS, value: {{ .Values.namespace | quote }}}
+            - {name: VERSION, value: {{ .Values.gatewayVersion | quote }}}
+            - {name: KC_URL, value: {{ include "openshell.keycloakUrl" . | quote }}}
+            - {name: KC_REALM, value: {{ .Values.keycloak.realm | quote }}}
+            - {name: KC_NAMESPACE, value: {{ .Values.keycloak.namespace | quote }}}
+            - {name: ISSUER, value: {{ include "openshell.issuer" . | quote }}}
+            - {name: CONSOLE_URL, value: "https://openshell.{{ .Values.deployer.domain }}"}
+            - {name: CONSOLE_REDIRECT, value: "https://openshell.{{ .Values.deployer.domain }}/oauth2/callback"}
+            - {name: GATEWAY_URL, value: "https://{{ .Values.gatewayService }}.{{ .Values.namespace }}.svc.cluster.local:8080"}
+            - {name: CLI_IMAGE, value: {{ include "openshell.cliImage" . | quote }}}
+            - {name: EAGLEEYE_NS, value: {{ if .Values.eagleeye.enabled }}{{ .Values.eagleeye.namespace | quote }}{{ else }}""{{ end }}}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              echo "== 1. CLI image openshell-cli:$VERSION"
+              if oc get istag "openshell-cli:$VERSION" -n "$NS" >/dev/null 2>&1; then
+                echo "built"
+              elif oc get builds -n "$NS" -l buildconfig=openshell-cli -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' |
+                  grep -qE '^(New|Pending|Running)$'; then
+                echo "building"
+              else
+                oc start-build openshell-cli -n "$NS" -o name
+              fi
+
+              echo "== 2. Keycloak ($ISSUER)"
+              for _ in $(seq 1 60); do
+                curl -skf "$ISSUER/.well-known/openid-configuration" >/dev/null && break
+                sleep 10
+              done
+              KC_ADMIN_USER=$(oc get secret keycloak-initial-admin -n "$KC_NAMESPACE" -o jsonpath='{.data.username}' | base64 -d)
+              KC_ADMIN_PASSWORD=$(oc get secret keycloak-initial-admin -n "$KC_NAMESPACE" -o jsonpath='{.data.password}' | base64 -d)
+              export KC_ADMIN_USER KC_ADMIN_PASSWORD
+              IDS=$(python3 /setup/keycloak.py)
+              unset KC_ADMIN_PASSWORD
+              # the dashboard's client; its cookie secret is made once and kept
+              cookie=$(oc get secret console-oidc -n "$NS" -o jsonpath='{.data.cookie-secret}' 2>/dev/null | base64 -d || true)
+              [ -n "$cookie" ] || cookie=$(head -c 24 /dev/urandom | base64 | tr -- '+/' '-_' | cut -c1-32)
+              jq -n --arg ns "$NS" --arg c "$cookie" --argjson ids "$IDS" '{apiVersion: "v1", kind: "Secret",
+                metadata: {name: "console-oidc", namespace: $ns},
+                stringData: {"client-secret": $ids.console, "cookie-secret": $c}}' | oc apply -f - >/dev/null
+              jq -n --arg ns "$NS" --argjson ids "$IDS" '{apiVersion: "v1", kind: "Secret",
+                metadata: {name: "openshell-eagleeye", namespace: $ns},
+                stringData: {"client-secret": $ids.eagleeye, subject: $ids.subjects.eagleeye}}' | oc apply -f - >/dev/null
+              echo "clients openshell-console, openshell-eagleeye (Secrets console-oidc, openshell-eagleeye)"
+
+              [ -n "$EAGLEEYE_NS" ] || { unset IDS; echo "done (no EagleEye)"; exit 0; }
+              echo "== 3. EagleEye's access ($EAGLEEYE_NS/eagleeye-engine-openshell)"
+              # the gateway's CA: made by the gateway's chart (certgen hook)
+              for _ in $(seq 1 60); do
+                ca=$(oc get secret openshell-client-tls -n "$NS" -o jsonpath='{.data.ca\.crt}' 2>/dev/null | base64 -d || true)
+                [ -n "$ca" ] && break
+                sleep 10
+              done
+              [ -n "$ca" ] || { echo "no gateway CA yet (Secret openshell-client-tls)" >&2; exit 1; }
+              engine=$(jq -n --arg ns "$EAGLEEYE_NS" --arg url "$GATEWAY_URL" --arg console "$CONSOLE_URL" \
+                --arg issuer "$ISSUER" --arg cli "$CLI_IMAGE" --arg ca "$ca" --argjson ids "$IDS" '{
+                apiVersion: "v1", kind: "Secret", metadata: {name: "eagleeye-engine-openshell", namespace: $ns},
+                stringData: {type: "openshell", url: $url, consoleUrl: $console, issuer: $issuer,
+                  clientId: "openshell-eagleeye", clientSecret: $ids.eagleeye, subject: $ids.subjects.eagleeye,
+                  cliImage: $cli, caCert: $ca}}')
+              unset IDS
+              # EagleEye's namespace may come later (its own Application): retried until it is there
+              for _ in $(seq 1 60); do
+                printf '%s' "$engine" | oc apply -f - >/dev/null 2>&1 && break
+                sleep 10
+              done
+              printf '%s' "$engine" | oc apply -f - >/dev/null
+              unset engine
+              echo "done"

@@ -11,6 +11,8 @@ data:
   OPENCODE_CONFIG_CONTENT: {{ dict "model" (printf "litellm/%s" .Values.sdlc.llm.model) "permission" .Values.sdlc.opencodePermission "provider" (dict "litellm" (dict "npm" "@ai-sdk/openai-compatible" "name" "LiteLLM" "options" (dict "baseURL" .Values.sdlc.llm.baseUrl "apiKey" "{env:OPENAI_API_KEY}") "models" (dict .Values.sdlc.llm.model (dict "name" .Values.sdlc.llm.model)))) | toJson | quote }}
 ---
 {{- end }}
+{{- if ne (.Values.sdlc.adaptPlan.runtime | default "openshell") "openshell" }}
+{{- /* legacy (sdlc.adaptPlan.runtime: agent-sandbox): the agent in an Agent Sandbox; by default: adapt-plan-openshell.yaml */}}
 apiVersion: tekton.dev/v1
 kind: Pipeline
 metadata:
@@ -291,6 +293,7 @@ spec:
               fi
               cleanup
               echo "STAGE complete: adapt-plan session succeeded"
+{{- end }}
 ---
 # Pipeline SA can manage ephemeral adapt-plan Sandboxes in the SDLC namespace.
 apiVersion: rbac.authorization.k8s.io/v1

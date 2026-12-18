@@ -48,6 +48,7 @@ spec:
     - name: argo-namespace
       value: openshift-gitops
     - name: argo-app
-      value: acme-apps-{{ $guid }}
+      # the Application running the app in PROD (with apps.promotion: its own, per environment)
+      value: {{ if and $.Values.apps.enabled $.Values.apps.promotion.enabled }}{{ .name }}-prod-{{ $guid }}{{ else }}acme-apps-{{ $guid }}{{ end }}
 {{- end }}
 {{- end }}

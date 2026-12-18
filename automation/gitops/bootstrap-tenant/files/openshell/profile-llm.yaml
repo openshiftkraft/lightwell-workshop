@@ -1,0 +1,23 @@
+# The model the agent thinks with (the lab's OpenAI-compatible endpoint): only OpenCode reaches it.
+id: lightwell-llm
+display_name: LLM (${TENANT})
+description: The workshop's model endpoint, for OpenCode
+category: inference
+credentials:
+  - name: api_key
+    description: model endpoint API key
+    env_vars: [OPENAI_API_KEY]
+    required: true
+    auth_style: bearer
+    header_name: authorization
+endpoints:
+  - host: ${LLM_HOST}
+    port: 443
+    path: /v1/**
+    protocol: rest
+    enforcement: ${ENFORCEMENT}
+    rules:
+      - allow: {method: GET, path: /v1/models}
+      - allow: {method: POST, path: /v1/chat/completions}
+      - allow: {method: POST, path: /v1/responses}
+binaries: [/usr/local/bin/opencode]

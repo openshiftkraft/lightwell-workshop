@@ -35,6 +35,13 @@ EDA_URL = (os.environ.get("EDA_URL") or "").rstrip("/") + ("/" if os.environ.get
 BUILD_NS = os.environ.get("BUILD_NAMESPACE", f"build-{GUID}")
 ARGO_NS = os.environ.get("ARGO_NAMESPACE", "openshift-gitops")
 ACME_APP = os.environ.get("ACME_APP_NAME", f"acme-apps-{GUID}")
+# With QA/PROD by GitOps Promoter each app has its own PROD Application: "<argo app>=<gitlab path>"
+# pairs, comma separated. Empty: ACME_APP deploys every app (its commit titles name them).
+ACME_APPS = [
+    tuple(p.strip().split("=", 1))
+    for p in os.environ.get("ACME_APPS", "").split(",")
+    if "=" in p
+] or [(ACME_APP, "")]
 APP_PATHS = [
     p.strip()
     for p in os.environ.get(
@@ -704,12 +711,18 @@ def gitlab_commit_title(revision: str) -> str:
     return (data.get("title") or data.get("message") or "").split("\n", 1)[0]
 
 
-def scan_argo_app() -> None:
+def scan_argo_apps() -> None:
+    for name, path in ACME_APPS:
+        scan_argo_app(name, path)
+
+
+def scan_argo_app(ACME_APP: str, app_path: str = "") -> None:
     """Post deploy comments to Snow when ArgoCD syncs a new revision.
 
     Snow resolution is handled by scan_merged_mrs() when a Lightwell MR
     merges — not here. This function only posts informational deploy
-    comments and optional EDA events.
+    comments and optional EDA events. app_path: the one app this
+    Application deploys (empty: the apps its commit title promotes).
     """
     code, app = k8s_request(
         "GET",
@@ -738,9 +751,12 @@ def scan_argo_app() -> None:
         return
 
     snow_map = load_snow_map()
-    title = gitlab_commit_title(revision)
-    apps = _PROMOTE_RE.findall(title)
-    paths = [p for a in apps for p in APP_PATHS if p.endswith("/" + a)]
+    if app_path:
+        paths = [app_path]
+    else:
+        title = gitlab_commit_title(revision)
+        apps = _PROMOTE_RE.findall(title)
+        paths = [p for a in apps for p in APP_PATHS if p.endswith("/" + a)]
     if not paths:
         _deploy_signaled.add(signal_key)
         patch_annotation(
@@ -783,10 +799,34 @@ def scan_argo_app() -> None:
     )
 
 
+def prime_argo_app(ACME_APP: str) -> None:
+    """Record an Application's current deploy without posting (only later ones are posted)."""
+    code, app = k8s_request(
+        "GET",
+        f"/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NS}/applications/{ACME_APP}",
+    )
+    if code != 200:
+        return
+    health, sync = app_health_sync(app)
+    if health and sync:
+        rev = app_deploy_revision(app)
+        key = f"{sync}/{health}@{rev}"
+        anns = (app.get("metadata") or {}).get("annotations") or {}
+        if not anns.get(ANN_SNOW_DEPLOY):
+            _deploy_signaled.add(key)
+            patch_annotation(
+                f"/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NS}/applications/{ACME_APP}",
+                ANN_SNOW_DEPLOY,
+                key,
+            )
+        else:
+            _deploy_signaled.add(anns.get(ANN_SNOW_DEPLOY) or key)
+
+
 def main() -> None:
     print(
         f"lifecycle-bridge starting guid={GUID} snow={SNOW_URL or 'off'} "
-        f"eda_posts={POST_EDA_EVENTS} build_ns={BUILD_NS} app={ACME_APP} "
+        f"eda_posts={POST_EDA_EVENTS} build_ns={BUILD_NS} apps={[a for a, _ in ACME_APPS]} "
         f"renovate_ns={RENOVATE_NS} paths={APP_PATHS}"
     )
     prime = os.environ.get("PRIME_WITHOUT_POST", "true").lower() in (
@@ -813,25 +853,8 @@ def main() -> None:
                     ANN_SNOW_BUILD,
                     status,
                 )
-        code, app = k8s_request(
-            "GET",
-            f"/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NS}/applications/{ACME_APP}",
-        )
-        if code == 200:
-            health, sync = app_health_sync(app)
-            if health and sync:
-                rev = app_deploy_revision(app)
-                key = f"{sync}/{health}@{rev}"
-                anns = (app.get("metadata") or {}).get("annotations") or {}
-                if not anns.get(ANN_SNOW_DEPLOY):
-                    _deploy_signaled.add(key)
-                    patch_annotation(
-                        f"/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NS}/applications/{ACME_APP}",
-                        ANN_SNOW_DEPLOY,
-                        key,
-                    )
-                else:
-                    _deploy_signaled.add(anns.get(ANN_SNOW_DEPLOY) or key)
+        for argo_app, _ in ACME_APPS:
+            prime_argo_app(argo_app)
         # Prime merged-MR set so we only act on future merges
         token = gitlab_token()
         if GITLAB_URL and token:
@@ -859,7 +882,7 @@ def main() -> None:
             scan_open_mrs_kill_renovate()
             scan_merged_mrs()
             scan_pipelineruns()
-            scan_argo_app()
+            scan_argo_apps()
         except Exception as e:  # noqa: BLE001
             print(f"loop error: {e}")
         time.sleep(POLL_SEC)

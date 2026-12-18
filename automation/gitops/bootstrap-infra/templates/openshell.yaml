@@ -1,0 +1,113 @@
+{{- if .Values.openshell.enabled }}
+{{- $issuer := printf "https://sso.%s/realms/%s" .Values.deployer.domain .Values.openshell.keycloakRealm }}
+# OpenShell: the sandboxes the tenants' remediation agent runs in (bootstrap-tenant
+# sdlc.adaptPlan.runtime: openshell). The gateway (one workspace per tenant, users and pipelines sign
+# in with the lab's Keycloak realm), then what it needs (cluster/openshell: CLI image, Keycloak
+# clients, EagleEye's access), then its dashboard (https://openshell.<domain>).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+{{ include "app-of-apps.metadata" (dict "name" "openshell-gateway" "namespace" .Values.argocd.namespace "syncWave" "7") }}
+spec:
+  destination:
+    namespace: {{ .Values.openshell.namespace }}
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    repoURL: {{ .Values.openshell.gateway.repoURL }}
+    chart: {{ .Values.openshell.gateway.chart }}
+    targetRevision: {{ .Values.openshell.gateway.version | quote }}
+    helm:
+      # values, not valuesObject: the nulls drop the chart's fixed UIDs (OpenShift assigns them)
+      values: |
+        podSecurityContext:
+          fsGroup: null
+        securityContext:
+          runAsUser: null
+        server:
+          logLevel: info
+          telemetryEnabled: false
+          oidc:
+            issuer: {{ $issuer }}
+            audience: openshell-api
+            rolesClaim: realm_access.roles
+            adminRole: openshell-admin
+            userRole: openshell-user
+          drivers:
+            kubernetes:
+              # one namespace per workspace (tenant)
+              workspaceMode: managed
+          # the gateway's own record of what happens, as OCSF JSONL (on its data volume)
+          ocsfLog:
+            enabled: true
+            path: /var/openshell/ocsf/gateway-ocsf.jsonl
+          dataStorageSize: 5Gi
+{{ include "app-of-apps.syncPolicy" . | indent 2 }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+{{ include "app-of-apps.metadata" (dict "name" "openshell" "namespace" .Values.argocd.namespace "syncWave" "8") }}
+spec:
+  destination:
+    namespace: {{ .Values.openshell.namespace }}
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    path: automation/gitops/cluster/openshell
+    repoURL: {{ .Values.gitops.repoURL }}
+    targetRevision: {{ .Values.gitops.targetRevision }}
+    helm:
+      valuesObject:
+        namespace: {{ .Values.openshell.namespace }}
+        gatewayService: openshell-gateway
+        gatewayVersion: {{ .Values.openshell.gateway.version | quote }}
+        deployer:
+          domain: {{ .Values.deployer.domain }}
+        keycloak:
+          realm: {{ .Values.openshell.keycloakRealm }}
+        eagleeye:
+          enabled: {{ .Values.eagleeye.enabled }}
+        cliImage: {{ .Values.cliImage }}
+        jobAnsibleImage: {{ .Values.jobAnsibleImage }}
+{{ include "app-of-apps.syncPolicy" . | indent 2 }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+{{ include "app-of-apps.metadata" (dict "name" "openshell-console" "namespace" .Values.argocd.namespace "syncWave" "9") }}
+spec:
+  destination:
+    namespace: {{ .Values.openshell.namespace }}
+    server: https://kubernetes.default.svc
+  project: default
+  source:
+    repoURL: {{ .Values.openshell.console.repoURL }}
+    chart: {{ .Values.openshell.console.chart }}
+    targetRevision: {{ .Values.openshell.console.version | quote }}
+    helm:
+      # people sign in with the lab's realm; the gateway decides what each one sees (their tenant's
+      # workspace), the dashboard only forwards their token
+      values: |
+        podSecurityContext:
+          fsGroup: null
+        securityContext:
+          runAsUser: null
+        # the gateway's Service is named after its Argo CD app (openshell-gateway), not the chart's
+        # default release name (openshell)
+        gateway:
+          serviceName: openshell-gateway
+        oidc:
+          provider: keycloak-oidc
+          issuer: {{ $issuer }}
+          audience: openshell-api
+          rolesClaim: realm_access.roles
+          adminRole: openshell-admin
+          userRole: openshell-user
+          clientId: openshell-console
+          existingSecret: console-oidc
+          codeChallengeMethod: S256
+          allowedRoles: [openshell-admin, openshell-user]
+        openshiftRoute:
+          enabled: true
+          host: openshell.{{ .Values.deployer.domain }}
+          termination: edge
+{{ include "app-of-apps.syncPolicy" . | indent 2 }}
+{{- end }}

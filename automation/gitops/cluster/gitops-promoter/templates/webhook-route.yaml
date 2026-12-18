@@ -1,0 +1,14 @@
+# GitLab push webhooks reach the Promoter here (each tenant's acme-deployment): promotion merge
+# requests open as soon as a branch moves
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: gitops-promoter-webhook
+  namespace: {{ .Values.argocd.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  host: promoter-webhook.{{ .Values.deployer.domain }}
+  to: {kind: Service, name: {{ .Values.argocd.instance }}-promoter-controller-manager}
+  port: {targetPort: 3333}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

@@ -1,0 +1,504 @@
+{{- if and .Values.build.enabled .Values.sdlc.enabled (.Values.sdlc.adaptPlan.enabled | default true) (eq (.Values.sdlc.adaptPlan.runtime | default "openshell") "openshell") }}
+{{- /*
+adapt-plan with its agent in an OpenShell sandbox (sdlc.adaptPlan.runtime: openshell; the gateway
+comes from bootstrap-infra openshell.enabled). Same name, params, task and agent as the Agent
+Sandbox variant (adapt-plan-pipeline.yaml), started by the same triggers. What changes:
+- strict policy (ConfigMap openshell-adapt-policy-<hash>, files/openshell/policy.yaml): deny by default;
+  files: /sandbox, /tmp writable, the image read-only; network: the providers' endpoints (GitLab on
+  the tenant's group, the model, TPA read-only) and the policy's (Maven mirror, telemetry);
+- no secret in the sandbox: GitLab (the remIQ agent's token, never root's), the model key and the TPA
+  client secret are providers; the agent sees placeholders, the gateway puts the values in on the
+  endpoints their profiles name (files/openshell/profile-*.yaml);
+- an audit trail: every connection, request and decision is an OCSF event of the sandbox, kept with
+  it (stopped, not deleted); proposed rules wait for a person in the OpenShell dashboard;
+- resume: once people approved the rules the agent was blocked on, resume=true (the same run's
+  params) starts the stopped sandbox again and continues the agent's session there.
+Job openshell-tenant-setup gives the tenant its workspace, members, profiles and providers.
+*/ -}}
+{{- $guid := .Values.guid }}
+{{- $os := .Values.sdlc.adaptPlan.openshell }}
+{{- $cli := printf "image-registry.openshift-image-registry.svc:5000/%s/openshell-cli:%s" $os.namespace $os.version }}
+{{- $maven := printf "http://nexus.%s.svc.cluster.local:8081/repository/maven-public" (include "bootstrap-tenant.nexusNamespace" .) }}
+{{- $telemetry := urlParse .Values.sdlc.tracing.endpoint }}
+{{- /* the sandbox's proxy resolves names itself, without the pod's search domains: a Service's
+     short name (x.ns.svc) is not found (policy_dns_upstream_nxdomain), its full name is */}}
+{{- $telemetryHost := index (splitList ":" $telemetry.host) 0 }}
+{{- if hasSuffix ".svc" $telemetryHost }}{{ $telemetryHost = printf "%s.cluster.local" $telemetryHost }}{{ end }}
+{{- $telemetryPort := index (splitList ":" $telemetry.host) 1 }}
+{{- $telemetryURL := printf "%s://%s:%s%s" $telemetry.scheme $telemetryHost $telemetryPort $telemetry.path }}
+{{- $kc := urlParse (include "bootstrap-tenant.keycloakUrl" .) }}
+{{- $vars := dict
+  "${TENANT}" $guid
+  "${ENFORCEMENT}" $os.enforcement
+  "${MAVEN_HOST}" (printf "nexus.%s.svc.cluster.local" (include "bootstrap-tenant.nexusNamespace" .))
+  "${MAVEN_PORT}" "8081"
+  "${TELEMETRY_HOST}" $telemetryHost
+  "${TELEMETRY_PORT}" $telemetryPort
+  "${GITLAB_HOST}" (printf "gitlab-%s.%s" .Values.gitlab.namespace .Values.deployer.domain)
+  "${GITLAB_GROUP}" (include "bootstrap-tenant.gitlabGroup" .)
+  "${LLM_HOST}" (index (splitList ":" (urlParse .Values.sdlc.llm.baseUrl).host) 0)
+  "${TPA_HOST}" (index (splitList ":" (urlParse (include "bootstrap-tenant.tpaUrl" .)).host) 0)
+  "${KC_HOST}" (index (splitList ":" $kc.host) 0)
+  "${KC_TOKEN_PATH}" (printf "%s/realms/%s/protocol/openid-connect/token" (trimSuffix "/" $kc.path) .Values.keycloak.realm) }}
+{{- $policy := .Files.Get "files/openshell/policy.yaml" }}
+{{- range $k, $v := $vars }}{{ $policy = replace $k (toString $v) $policy }}{{ end }}
+{{- $helpers := print (.Files.Get "files/openshell/transcript.py") (.Files.Get "files/openshell/agent-stream.py") (.Files.Get "files/openshell/resume.sh") }}
+{{- /* named by its content: the tenant app ignores ConfigMap data, so an edit needs a new name */}}
+{{- $policyCM := printf "openshell-adapt-policy-%s" (print $policy $helpers | sha256sum | trunc 8) }}
+# the agent's sandbox policy and the helper scripts the Pipeline uploads into the sandbox
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $policyCM }}
+  namespace: build-{{ $guid }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"
+data:
+  policy.yaml: |
+{{ $policy | indent 4 }}
+  transcript.py: |
+{{ .Files.Get "files/openshell/transcript.py" | indent 4 }}
+  agent-stream.py: |
+{{ .Files.Get "files/openshell/agent-stream.py" | indent 4 }}
+  resume.sh: |
+{{ .Files.Get "files/openshell/resume.sh" | indent 4 }}
+---
+# what Job openshell-tenant-setup gives the gateway: the profiles (rendered) and its script
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openshell-tenant-setup
+  namespace: {{ include "bootstrap-tenant.jobNamespace" . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "5"
+data:
+  setup.sh: |
+{{ .Files.Get "files/openshell/setup.sh" | indent 4 }}
+  keycloak.py: |
+{{ .Files.Get "files/openshell/keycloak.py" | indent 4 }}
+{{- range $f := list "profile-gitlab.yaml" "profile-llm.yaml" "profile-tpa.yaml" }}
+{{- $p := $.Files.Get (printf "files/openshell/%s" $f) }}
+{{- range $k, $v := $vars }}{{ $p = replace $k (toString $v) $p }}{{ end }}
+  {{ $f }}: |
+{{ $p | indent 4 }}
+{{- end }}
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: adapt-plan
+  namespace: build-{{ $guid }}
+  annotations:
+    lightwell.io/flow: adapt-plan-gated
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  description: >-
+    remIQ adapt-plan in an OpenShell sandbox. MODE=plan on a failed MR pipeline, apply/tweak on
+    /approve-plan or /tweak-plan.
+  params:
+    - {name: bundle-json, type: string, description: Failure bundle JSON}
+    - {name: run-id, type: string, description: Unique suffix for Sandbox / branch naming}
+    - {name: mode, type: string, default: plan, description: plan | apply | tweak}
+    - {name: issue-iid, type: string, default: "", description: GitLab issue iid (required for apply/tweak)}
+    - {name: comment-body, type: string, default: "", description: Issue note body (tweak instructions)}
+    - {name: resume, type: string, default: "", description: "true: continue this run's agent session in its sandbox"}
+  tasks:
+    - name: run-sandbox-session
+      params:
+        - {name: bundle-json, value: $(params.bundle-json)}
+        - {name: run-id, value: $(params.run-id)}
+        - {name: mode, value: $(params.mode)}
+        - {name: issue-iid, value: $(params.issue-iid)}
+        - {name: comment-body, value: $(params.comment-body)}
+        - {name: resume, value: $(params.resume)}
+      taskSpec:
+        params:
+          - {name: bundle-json, type: string}
+          - {name: run-id, type: string}
+          - {name: mode, type: string}
+          - {name: issue-iid, type: string}
+          - {name: comment-body, type: string}
+          - {name: resume, type: string}
+        volumes:
+          - {name: ca, configMap: {name: openshell-ca}}
+          - {name: policy, configMap: {name: {{ $policyCM }}}}
+        steps:
+          - name: openshell-sandbox
+            image: "{{ $cli }}"
+            volumeMounts:
+              - {name: ca, mountPath: /openshell/ca}
+              - {name: policy, mountPath: /openshell/policy}
+            env:
+              - {name: SDLC_NS, value: "{{ include "bootstrap-tenant.sdlcNamespace" . }}"}
+              - {name: TENANT, value: "{{ $guid }}"}
+              # the agent's policy (openshell-adapt-policy-<hash>) is rendered from these same values
+              - {name: OPENCODE_IMAGE, value: "{{ include "bootstrap-tenant.opencodeImage" . }}"}
+              - {name: MAVEN_MIRROR, value: "{{ $maven }}"}
+              - {name: TELEMETRY, value: "{{ $telemetryURL }}"}
+              - {name: DEVSPACES_WORKSPACE, value: "{{ include "bootstrap-tenant.devspacesWorkspaceName" . }}"}
+              - {name: DEVSPACES_NS, value: "{{ include "bootstrap-tenant.devspacesNamespace" . }}"}
+              - {name: TIMEOUT_SEC, value: {{ .Values.sdlc.adaptPlan.timeoutSec | quote }}}
+              - {name: BUNDLE_JSON, value: $(params.bundle-json)}
+              - {name: RUN_ID, value: $(params.run-id)}
+              - {name: ADAPT_PLAN_MODE, value: $(params.mode)}
+              - {name: ISSUE_IID_PARAM, value: $(params.issue-iid)}
+              - {name: COMMENT_BODY, value: $(params.comment-body)}
+              - {name: RESUME, value: $(params.resume)}
+              - {name: RUN_NAMESPACE, value: $(context.pipelineRun.namespace)}
+              - {name: PIPELINE_RUN, value: $(context.pipelineRun.name)}
+              - {name: TPA_ENDPOINT, value: "{{ include "bootstrap-tenant.tpaUrl" . }}"}
+              - {name: TPA_CLIENT, value: "{{ .Values.tpa.oidc.cliClientId }}"}
+              - {name: TOKEN_URL, value: "{{ include "bootstrap-tenant.keycloakUrl" . }}/realms/{{ .Values.keycloak.realm }}/protocol/openid-connect/token"}
+              - {name: DEVSPACES_BASE, value: "{{ include "bootstrap-tenant.devspacesFactoryBase" . }}"}
+              # the tenant's client on the gateway (workspace {{ $guid }} only)
+              - {name: OPENSHELL_ENDPOINT, valueFrom: {secretKeyRef: {name: openshell-ci, key: gateway}}}
+              - {name: OPENSHELL_ISSUER, valueFrom: {secretKeyRef: {name: openshell-ci, key: issuer}}}
+              - {name: OPENSHELL_CLIENT_ID, valueFrom: {secretKeyRef: {name: openshell-ci, key: client-id}}}
+              - {name: OPENSHELL_CONSOLE, valueFrom: {secretKeyRef: {name: openshell-ci, key: console}}}
+              - {name: OPENSHELL_OIDC_CLIENT_SECRET, valueFrom: {secretKeyRef: {name: openshell-ci, key: client-secret}}}
+            script: |
+              #!/usr/bin/env bash
+              set -euo pipefail
+              RAW="adapt-$RUN_ID"
+              DOC=$(echo "$RAW" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | cut -c1-46 | sed 's/-$//')
+              # OpenShell sandbox names are at most 19 characters: a longer run's is a hash of it
+              NAME=$DOC
+              [ ${#NAME} -le 19 ] || NAME="adapt-$(printf '%s' "$RUN_ID" | sha1sum | cut -c1-13)"
+              MODE=$ADAPT_PLAN_MODE
+              [ -n "$MODE" ] || MODE=plan
+              echo "STAGE kickoff: OpenShell sandbox $NAME in workspace $TENANT mode=$MODE${RESUME:+ (resume)}"
+
+              # the gateway, as the tenant's pipelines (client credentials; its CA added to the system's)
+              cat /etc/pki/tls/certs/ca-bundle.crt /openshell/ca/ca.crt > /tmp/ca-bundle.pem
+              export SSL_CERT_FILE=/tmp/ca-bundle.pem HOME=/tmp
+              openshell gateway add "$OPENSHELL_ENDPOINT" --name lab --oidc-issuer "$OPENSHELL_ISSUER" \
+                --oidc-client-id "$OPENSHELL_CLIENT_ID" --oidc-audience openshell-api >/dev/null
+              export OPENSHELL_GATEWAY=lab OPENSHELL_WORKSPACE=$TENANT
+              # however the run ends, its sandbox is stopped (kept: its audit, and what a resume needs)
+              trap 'openshell sandbox stop "$NAME" >/dev/null 2>&1 || true' EXIT
+
+              # what the agent is told (nothing secret: GitLab, the model and TPA are providers)
+              GITLAB=$(oc get secret -n "$SDLC_NS" gitlab-credentials -o jsonpath='{.data.url}' | base64 -d)
+              GITLAB_USER=$(oc get secret -n "$SDLC_NS" gitlab-remiq-agent-pat -o jsonpath='{.data.username}' | base64 -d)
+              GITLAB_HOST=$(echo "$GITLAB" | sed -E 's#^https?://([^/:]+).*#\1#')
+              OPENCODE_CONFIG=$(oc get configmap -n "$SDLC_NS" adapt-plan-opencode-config -o jsonpath='{.data.OPENCODE_CONFIG_CONTENT}' 2>/dev/null || true)
+              APPS=$(oc get repositories.pipelinesascode.tekton.dev -o jsonpath='{range .items[*]}{.metadata.name}{","}{end}' | sed 's/,$//')
+              ISSUE=$ISSUE_IID_PARAM
+              PROJECT=$(printf '%s' "$BUNDLE_JSON" | sed -nE 's/.*"project_path" *: *"([^"]+)".*/\1/p' | head -1)
+              MR=$(printf '%s' "$BUNDLE_JSON" | sed -nE 's/.*"mr_iid" *: *"?([0-9]+)"?.*/\1/p' | head -1)
+              mkdir -p /tmp/upload
+              printf '%s' "$BUNDLE_JSON" > /tmp/upload/lightwell-failure-bundle.json
+
+              if [ "$RESUME" = true ]; then
+                # the run's sandbox, stopped when it ended: started again, its /sandbox kept
+                openshell sandbox get "$NAME" >/dev/null 2>&1 ||
+                  { echo "ERROR: nothing to resume: no sandbox $NAME" >&2; exit 7; }
+                openshell sandbox start "$NAME" >/dev/null 2>&1 || true
+                for i in $(seq 1 60); do
+                  openshell sandbox exec -n "$NAME" --no-tty --timeout 20 -- true >/dev/null 2>&1 && break
+                  [ "$i" -lt 60 ] || { echo "ERROR: sandbox $NAME did not start" >&2; exit 7; }
+                  sleep 3
+                done
+                echo "STAGE sandbox: $OPENSHELL_CONSOLE (workspace $TENANT, sandbox $NAME, started again)"
+              else
+              # a rerun of the same run replaces its sandbox; the others stay, with their audit
+              openshell sandbox delete "$NAME" >/dev/null 2>&1 || true
+              # OPENCODE_CONFIG_CONTENT and COMMENT_BODY are read from this environment (--env-from):
+              # not in the command line
+              export OPENCODE_CONFIG_CONTENT=$OPENCODE_CONFIG
+              openshell sandbox create --name "$NAME" --from "$OPENCODE_IMAGE" \
+                --policy /openshell/policy/policy.yaml \
+                --provider gitlab --provider lightwell-llm --provider lightwell-tpa --no-auto-providers \
+                --label app=adapt-plan --label "lightwell.guid=$TENANT" --label "lightwell.adapt-run=$RUN_ID" \
+                --label "lightwell.adapt-mode=$MODE" \
+                --label "eagleeye.io/sandbox=$RUN_ID" --label "eagleeye.io/namespace=$RUN_NAMESPACE" \
+                --annotation "eagleeye.io/pipelinerun=$TENANT/$PIPELINE_RUN" \
+                --annotation "eagleeye.io/project=$PROJECT" --annotation "eagleeye.io/change=$MR" \
+                --annotation "eagleeye.io/issue=$ISSUE" \
+                --env OPENCODE_DISABLE_AUTOUPDATE=true --env OPENCODE_DISABLE_MODELS_FETCH=true \
+                --env HOME=/sandbox --env XDG_DATA_HOME=/sandbox/.local/share \
+                --env XDG_CACHE_HOME=/sandbox/.cache --env XDG_CONFIG_HOME=/sandbox/.config \
+                --env "OTEL_EXPORTER_OTLP_ENDPOINT=$TELEMETRY" \
+                --env "OTEL_RESOURCE_ATTRIBUTES=lightwell.guid=$TENANT,lightwell.component=adapt-plan,lightwell.mode=$MODE,lightwell.run=$RUN_ID" \
+                --env FAILURE_BUNDLE_PATH=/sandbox/bundle/lightwell-failure-bundle.json \
+                --env "ADAPT_PLAN_TIMEOUT_SEC=$TIMEOUT_SEC" --env "ADAPT_PLAN_MODE=$MODE" \
+                --env "ISSUE_IID=$ISSUE" --env-from COMMENT_BODY \
+                --env "LIGHTWELL_GUID=$TENANT" \
+                --env "MAVEN_MIRROR_URL=$MAVEN_MIRROR" \
+                --env "TPA_URL=$TPA_ENDPOINT" --env "TPA_CLIENT_ID=$TPA_CLIENT" --env "KC_TOKEN_URL=$TOKEN_URL" \
+                --env "TPA_APPS=$APPS" \
+                --env "GITLAB_URL=$GITLAB" --env "GITLAB_USERNAME=$GITLAB_USER" \
+                --env "DEVSPACES_FACTORY_BASE=$DEVSPACES_BASE" --env "DEVSPACES_WORKSPACE_NAME=$DEVSPACES_WORKSPACE" \
+                --env "DEVSPACES_NS=$DEVSPACES_NS" \
+                --env-from OPENCODE_CONFIG_CONTENT --no-credential-warnings \
+                --detach --no-tty -- sleep 86400 >/dev/null
+              echo "STAGE sandbox: $OPENSHELL_CONSOLE (workspace $TENANT, sandbox $NAME)"
+              openshell sandbox upload --no-git-ignore "$NAME" /tmp/upload/lightwell-failure-bundle.json /sandbox/bundle/ >/dev/null
+              fi
+              # the helper scripts: transcript, live agent log, resume (a ConfigMap mount holds symlinks:
+              # upload the files themselves)
+              mkdir -p /tmp/eagleeye && cp -L /openshell/policy/transcript.py /openshell/policy/agent-stream.py \
+                /openshell/policy/resume.sh /tmp/eagleeye/
+              for f in transcript.py agent-stream.py resume.sh; do
+                openshell sandbox upload --no-git-ignore "$NAME" "/tmp/eagleeye/$f" /sandbox/.eagleeye/ >/dev/null
+              done
+
+              # the agent: the lab's script (resumed: resume.sh, continuing its session), its clone URL (oauth2:<GITLAB_PAT>) rewritten by git to the
+              # git credential's placeholder (Basic auth is where the profile puts that one); next to
+              # it, what the agent does as it happens (OpenCode's events), as AGENT lines of this log
+              set +e
+              AGENT_SCRIPT=/app/scripts/adapt-plan-autonomous.sh
+              [ "$RESUME" != true ] || AGENT_SCRIPT=/sandbox/.eagleeye/resume.sh
+              openshell sandbox exec -n "$NAME" --no-tty --timeout "$((TIMEOUT_SEC + 120))" -- sh -c '
+                enc() { python3 -c "import os,sys,urllib.parse;print(urllib.parse.quote(os.environ[sys.argv[1]],safe=\"\"))" "$1"; }
+                export GIT_CONFIG_COUNT=1
+                export GIT_CONFIG_KEY_0="url.https://oauth2:$(enc GITLAB_GIT_TOKEN)@'"$GITLAB_HOST"'/.insteadOf"
+                export GIT_CONFIG_VALUE_0="https://oauth2:$(enc GITLAB_PAT)@'"$GITLAB_HOST"'/"
+                # Maven reads $HOME/.m2/settings.xml: the lab script writes the mirror in /tmp/.m2
+                export HOME=/sandbox MAVEN_MIRROR_URL='"$MAVEN_MIRROR"'
+                mkdir -p /tmp/.m2 /sandbox/.m2 && ln -sf /tmp/.m2/settings.xml /sandbox/.m2/settings.xml
+                python3 /sandbox/.eagleeye/agent-stream.py http://127.0.0.1:4096 "AGENT " 2>/dev/null &
+                exec /bin/sh '"$AGENT_SCRIPT" 2>&1 | tee /tmp/agent.log
+              rc=${PIPESTATUS[0]}
+              set -e
+
+              # the agent's conversation with the model (OpenCode's session: prompts, answers, tool
+              # calls), as a document of this run: ConfigMap adapt-transcript-<run>, transcript.md
+              SESSION=$(sed -nE 's/.*STAGE session: Session ([A-Za-z0-9_-]+).*/\1/p' /tmp/agent.log | tail -1)
+              if [ -n "$SESSION" ]; then
+                if openshell sandbox exec -n "$NAME" --no-tty --timeout 120 -- sh -c "
+                    cd /sandbox/work 2>/dev/null || cd /sandbox
+                    XDG_DATA_HOME=/sandbox/.local/share XDG_CACHE_HOME=/sandbox/.cache XDG_CONFIG_HOME=/sandbox/.config HOME=/sandbox opencode export '$SESSION' > /sandbox/.eagleeye/session.json 2>/dev/null &&
+                    python3 /sandbox/.eagleeye/transcript.py /sandbox/.eagleeye/session.json '$RUN_ID' '$MODE'" > /tmp/transcript.md &&
+                   [ -s /tmp/transcript.md ]; then
+                  oc create configmap "adapt-transcript-$DOC" --from-file=transcript.md=/tmp/transcript.md \
+                    --dry-run=client -o yaml |
+                    oc label --local -f - app=adapt-plan "lightwell.adapt-run=$RUN_ID" "lightwell.adapt-mode=$MODE" -o yaml |
+                    oc apply -f - >/dev/null ||
+                    echo "WARN: could not save the transcript of session $SESSION" >&2
+                  echo "STAGE transcript: session $SESSION, $(wc -c < /tmp/transcript.md) bytes: configmap adapt-transcript-$DOC"
+                else
+                  echo "WARN: could not export session $SESSION" >&2
+                fi
+              fi
+              # what a resume continues from (resume.sh): the session, its work tree and merge request
+              if [ -n "$SESSION" ] && [ "$MODE" != plan ]; then
+                q() { sed -nE "$1" /tmp/agent.log | tail -1; }
+                [ "$RESUME" = true ] || {
+                  echo "SESSION_ID='$SESSION'"
+                  echo "AGENT='$(q 's/.*STAGE session: creating agent=([A-Za-z0-9_-]+).*/\1/p')'"
+                  echo "WORK_DIR='/sandbox/work'"
+                  echo "MR_SOURCE_BRANCH='$(q 's/.*STAGE prep: fetch merge-request.*source_branch=([^)]*)\).*/\1/p')'"
+                  echo "PROJECT_PATH='$(q 's/.*STAGE announce: project=([^ ]*) .*/\1/p')'"
+                  echo "MR_IID='$(q 's/.*STAGE announce: .* mr=!([0-9]*).*/\1/p')'"
+                  echo "ISSUE_IID='$(q 's/.*STAGE announce: .* issue=#([0-9]*).*/\1/p')'"
+                } > /tmp/eagleeye/state.env
+                [ "$RESUME" = true ] || openshell sandbox upload --no-git-ignore "$NAME" /tmp/eagleeye/state.env /sandbox/.eagleeye/ >/dev/null || true
+              fi
+              # the sandbox stays (stopped): its policy, decisions and audit remain readable
+              openshell sandbox stop "$NAME" >/dev/null 2>&1 || true
+              denied=$(openshell logs "$NAME" 2>/dev/null | grep -c 'DENIED' || true)
+              echo "STAGE audit: $denied denied connection(s) or request(s): openshell logs $NAME (workspace $TENANT)"
+              rules=$(openshell rule get "$NAME" --status pending 2>/dev/null || true)
+              if printf '%s' "$rules" | grep -q 'Status: pending'; then
+                echo "STAGE rules: $(printf '%s' "$rules" | grep -c 'Status: pending') proposed rule(s) wait for a person: $OPENSHELL_CONSOLE/workspaces/$TENANT/sandboxes/$NAME?tab=proposals, then resume this run"
+                printf '%s\n' "$rules" | grep -E '^ *(Rule|Endpoints|Binary|Hits):' | sed 's/^ */  /'
+              fi
+              if [ "$rc" -ne 0 ]; then
+                echo "ERROR: adapt-plan sandbox session failed (exit $rc)" >&2
+                exit "$rc"
+              fi
+              echo "STAGE complete: adapt-plan session succeeded"
+
+---
+# Job openshell-tenant-setup (as lightwell-tenant-jobs) reads what the tenant's identities and
+# providers are made from, and writes the pipelines' access (Secret openshell-ci, ConfigMap openshell-ca)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: {{ $os.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [openshell-eagleeye, openshell-client-tls]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: {{ $os.namespace }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-tenant-setup-{{ $guid }}}
+subjects:
+  - {kind: ServiceAccount, name: lightwell-tenant-jobs, namespace: {{ include "bootstrap-tenant.jobNamespace" . }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: {{ .Values.keycloakNamespace | default "keycloak" }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [keycloak-initial-admin]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: {{ .Values.keycloakNamespace | default "keycloak" }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-tenant-setup-{{ $guid }}}
+subjects:
+  - {kind: ServiceAccount, name: lightwell-tenant-jobs, namespace: {{ include "bootstrap-tenant.jobNamespace" . }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: {{ include "bootstrap-tenant.sdlcNamespace" . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [gitlab-remiq-agent-pat, {{ include "bootstrap-tenant.opencodeLlmSecretName" . }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: {{ include "bootstrap-tenant.sdlcNamespace" . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-tenant-setup-{{ $guid }}}
+subjects:
+  - {kind: ServiceAccount, name: lightwell-tenant-jobs, namespace: {{ include "bootstrap-tenant.jobNamespace" . }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: build-{{ $guid }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [oidc-cli, openshell-ci]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [secrets, configmaps]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openshell-ca]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openshell-tenant-setup-{{ $guid }}
+  namespace: build-{{ $guid }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: openshell-tenant-setup-{{ $guid }}}
+subjects:
+  - {kind: ServiceAccount, name: lightwell-tenant-jobs, namespace: {{ include "bootstrap-tenant.jobNamespace" . }}}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openshell-tenant-setup
+  namespace: {{ include "bootstrap-tenant.jobNamespace" . }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "6"
+    argocd.argoproj.io/sync-options: Force=true,Replace=true
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      serviceAccountName: lightwell-tenant-jobs
+      restartPolicy: OnFailure
+      volumes:
+        - {name: setup, configMap: {name: openshell-tenant-setup}}
+        - {name: shared, emptyDir: {medium: Memory}}
+      initContainers:
+        # the tenant's identities (Keycloak), the pipelines' access (Secret openshell-ci) and the
+        # gateway's CA (ConfigMap openshell-ca), and for the next container: the CA, the admin
+        # client's secret and the members' subjects (/shared, in memory)
+        - name: identities
+          image: {{ .Values.jobAnsibleImage }}
+          volumeMounts:
+            - {name: setup, mountPath: /setup}
+            - {name: shared, mountPath: /shared}
+          env:
+            - {name: GUID, value: {{ $guid | quote }}}
+            - {name: USERNAME, value: {{ .Values.username | quote }}}
+            - {name: BUILD_NS, value: build-{{ $guid }}}
+            - {name: OS_NS, value: {{ $os.namespace | quote }}}
+            - {name: KC_URL, value: {{ include "bootstrap-tenant.keycloakUrl" . | quote }}}
+            - {name: KC_REALM, value: {{ .Values.keycloak.realm | quote }}}
+            - {name: KC_NAMESPACE, value: {{ .Values.keycloakNamespace | default "keycloak" | quote }}}
+            - {name: ISSUER, value: "{{ include "bootstrap-tenant.keycloakUrl" . }}/realms/{{ .Values.keycloak.realm }}"}
+            - {name: GATEWAY_URL, value: "https://{{ $os.service | default "openshell-gateway" }}.{{ $os.namespace }}.svc.cluster.local:8080"}
+            - {name: CONSOLE_URL, value: "https://openshell.{{ .Values.deployer.domain }}"}
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+              # the gateway and its shared identities come from the cluster (cluster/openshell)
+              for _ in $(seq 1 90); do
+                ca=$(oc get secret openshell-client-tls -n "$OS_NS" -o jsonpath='{.data.ca\.crt}' 2>/dev/null | base64 -d || true)
+                admin=$(oc get secret openshell-eagleeye -n "$OS_NS" -o jsonpath='{.data.client-secret}' 2>/dev/null | base64 -d || true)
+                [ -n "$ca" ] && [ -n "$admin" ] && break
+                echo "waiting for OpenShell ($OS_NS: openshell-client-tls, openshell-eagleeye)"
+                sleep 10
+              done
+              [ -n "$ca" ] && [ -n "$admin" ] || { echo "OpenShell is not set up in $OS_NS" >&2; exit 1; }
+              printf '%s\n' "$ca" > /shared/ca.crt
+              printf '%s' "$admin" > /shared/admin-secret
+              unset admin
+              KC_ADMIN_USER=$(oc get secret keycloak-initial-admin -n "$KC_NAMESPACE" -o jsonpath='{.data.username}' | base64 -d)
+              KC_ADMIN_PASSWORD=$(oc get secret keycloak-initial-admin -n "$KC_NAMESPACE" -o jsonpath='{.data.password}' | base64 -d)
+              export KC_ADMIN_USER KC_ADMIN_PASSWORD
+              IDS=$(python3 /setup/keycloak.py)
+              unset KC_ADMIN_PASSWORD
+              jq -r '"user=\(.user)\nci=\(.ci)"' <<<"$IDS" > /shared/members
+              jq -n --arg ns "$BUILD_NS" --arg gw "$GATEWAY_URL" --arg issuer "$ISSUER" --arg id "openshell-ci-$GUID" \
+                --arg console "$CONSOLE_URL" --argjson ids "$IDS" '{apiVersion: "v1", kind: "Secret",
+                metadata: {name: "openshell-ci", namespace: $ns},
+                stringData: {gateway: $gw, issuer: $issuer, "client-id": $id, "client-secret": $ids.secret,
+                  subject: $ids.ci, console: $console}}' | oc apply -f - >/dev/null
+              unset IDS
+              oc create configmap openshell-ca -n "$BUILD_NS" --from-file=ca.crt=/shared/ca.crt \
+                --dry-run=client -o yaml | oc apply -f - >/dev/null
+              echo "client openshell-ci-$GUID (Secret openshell-ci), gateway CA (ConfigMap openshell-ca)"
+      containers:
+        - name: workspace
+          image: {{ $cli }}
+          imagePullPolicy: Always
+          command: [bash, /setup/setup.sh]
+          volumeMounts:
+            - {name: setup, mountPath: /setup}
+            - {name: shared, mountPath: /shared}
+          env:
+            - {name: GUID, value: {{ $guid | quote }}}
+            - {name: USERNAME, value: {{ .Values.username | quote }}}
+            - {name: BUILD_NS, value: build-{{ $guid }}}
+            - {name: SDLC_NS, value: {{ include "bootstrap-tenant.sdlcNamespace" . | quote }}}
+            - {name: LLM_SECRET, value: {{ include "bootstrap-tenant.opencodeLlmSecretName" . | quote }}}
+            - {name: ISSUER, value: "{{ include "bootstrap-tenant.keycloakUrl" . }}/realms/{{ .Values.keycloak.realm }}"}
+            - {name: GATEWAY_URL, value: "https://{{ $os.service | default "openshell-gateway" }}.{{ $os.namespace }}.svc.cluster.local:8080"}
+{{- end }}

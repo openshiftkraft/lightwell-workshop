@@ -1171,6 +1171,26 @@ Copy and fill for each new decision:
 | **Decision** | (1) Expandable parent/child grouping with triangle expanders, indented child cells, blue stripe, persisted expand state. (2) Parent/child links with truncated descriptions in detail view. (3) Attachment API (POST multipart or JSON base64, GET list, GET download). (4) `formatInlineMd` extended for relative path links. (5) `In Progress` added to `OPEN_STATES`. |
 | **Consequences** | UI shows the remediation hierarchy clearly. Agents can attach analysis reports to tickets. |
 
+## ADR-106 — Every PROD promotion is merged by a person
+
+| Field | Content |
+|-------|---------|
+| **Date** | 2026-12-16 |
+| **Title** | GitOps Promoter never merges PROD's promotion by itself |
+| **Context** | PROD's promotion was merged by the Promoter for `auto_approve` applications and by a person for `needs_approval` ones. With LOW risk merge requests now merged by GitLab ([ADR-105](#adr-105--renovate-auto-merges-low-risk-lightwell-merge-requests)), a LOW remediation reached PROD with no person at all (tenant `dmn84`: merge to PROD in 3.5 minutes). |
+| **Decision** | Every app's PromotionStrategy has `autoMerge: false` on `environment/<app>/prod`. QA stays automatic. PROD's promotion merge request in `acme-deployment` opens once QA is healthy (`argocd-health`) and Conforma passed (`conforma`), and a person merges it. The application policy's `approval` no longer changes the promotion. |
+| **Consequences** | Each remediation, whatever its risk, stops before PROD for a person; QA shows the fix running first. EagleEye shows the PROD step as "Waiting for approval" with the promotion merge request. Snow children resolve on the application merge request's merge (ADR-100), not on PROD. |
+
+## ADR-105 — Renovate auto-merges LOW risk Lightwell merge requests
+
+| Field | Content |
+|-------|---------|
+| **Date** | 2026-12-16 |
+| **Title** | A LOW risk application's Lightwell merge request is merged by GitLab once its pipeline succeeds |
+| **Context** | Every Lightwell merge request waited for a person ([ADR-069](#adr-069--tekton-runs-are-the-remediation-control-plane)), also for applications whose policy says the change is low risk. The safety the person added is already in GitLab: `only_allow_merge_if_pipeline_succeeds` holds every merge request until `build-pull-request` (the validation table) is green, and a request with no pipeline yet is `ci_must_pass`. PROD is still held by Conforma. |
+| **Decision** | `renovate_job()` adds `automerge`, `automergeType: pr` and `platformAutomerge` to the Renovate configuration when the application's `.lightwell/policy.json` has `riskClass: LOW`: Renovate sets GitLab's "merge when pipeline succeeds" when it opens the request. Any other risk class (HIGH, MEDIUM, none) is merged by a person, as before. The request's description says which. `report-generator-app` (owner `renovate`) is not concerned: the intake makes no Renovate Job for it. The intake script's ConfigMap is named by content hash, so tenants run the new script (the tenant application ignores ConfigMap data). |
+| **Consequences** | A LOW risk remediation goes from publication to QA with no person: merge on a green pipeline, build, QA; PROD waits for a person ([ADR-106](#adr-106--every-prod-promotion-is-merged-by-a-person)). A failed validation is never merged and goes to the adapt-plan path as before. Module 3's low-risk section shows the request merging itself. GitLab refuses auto-merge until the request has a pipeline, and Renovate's default wait for one (~14 s) is shorter than Pipelines as Code's start (~1 min): the Job sets `RENOVATE_X_GITLAB_AUTO_MERGEABLE_CHECK_ATTEMPS=10` and `RENOVATE_X_GITLAB_MERGE_REQUEST_DELAY=1000` (waits up to ~6 min, stops as soon as the pipeline runs). If it still fails, the request stays open for a person (fails safe). |
+
 ## ADR-101 — MLflow from RHOAI as a second trace sink, via collector fan-out
 
 | Field | Content |

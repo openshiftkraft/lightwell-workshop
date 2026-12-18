@@ -240,6 +240,19 @@ sdlc:
   adaptPlan:
     enabled: true
     timeoutSec: 1800
+    # where the agent runs: openshell (an OpenShell sandbox per run, from bootstrap-infra openshell:
+    # deny-by-default policy, no secret in the sandbox (the gateway injects the GitLab, model and TPA
+    # credentials), an audit trail, and rules the agent proposes for a person to approve, after which
+    # the run is resumed). agent-sandbox (an Agent Sandbox per run) is the legacy runtime.
+    runtime: openshell
+    openshell:
+      namespace: openshell
+      # the gateway's Service (bootstrap-infra names it after its Application, openshell-gateway)
+      service: openshell-gateway
+      # the gateway's version (its CLI image openshell-cli:<version> is built in the namespace above)
+      version: 0.1.9
+      # enforce: denied traffic is blocked; audit: only logged
+      enforcement: enforce
     devspaces:
       enabled: true
       namespace: "" # default user-{guid}-devspaces (Che user ns)
@@ -287,3 +300,42 @@ apps:
   imageTag: latest
   repoURL: https://github.com/redhat-ads-tech/acme-deployment.git
   sourceRef: v2-main
+  # QA then PROD per app, promoted by GitOps Promoter (needs promotion.enabled in bootstrap-infra).
+  # Off: one Application acme-apps-<guid> deploys every app (PROD only). On: acme-deployment's main
+  # stays the source; a push to it renders each app and environment into its own branch
+  # (environment/<app>/<env>), QA is promoted once rendered; PROD, once QA is healthy and Conforma
+  # passed, by a person merging the promotion merge request (every app, ADR-106). Each app runs as
+  # <app>-qa and <app>-prod in user-<guid>-app.
+  promotion:
+    enabled: true
+    # Conforma gate on PROD: the image PROD would run must be signed by Tekton Chains (keyless,
+    # through the cluster's Trusted Artifact Signer) and carry its attestation, or the promotion
+    # waits. Checked by `ec validate image` when PROD's proposal is rendered.
+    conforma:
+      enabled: true
+      # Enterprise Contract policy (YAML or JSON). ec validate image always checks the signature and the
+      # attestation (built-in); these rules from Conforma's release policy (pinned) then check the
+      # provenance Tekton Chains wrote: a known attestation type, SLSA provenance, built by Tekton
+      # Chains, by a pipeline whose build task produced this image. Konflux-only rules (trusted tasks,
+      # required Konflux tasks, Clair CVE scans) are left out, and so are the source rules
+      # (slsa_source_version_controlled.*): the apps' .tekton/ build pipelines publish no
+      # CHAINS-GIT_URL/CHAINS-GIT_COMMIT results, so the provenance names no git commit.
+      policy: |
+        sources:
+          - name: release
+            policy:
+              - oci::quay.io/conforma/release-policy:git-dec60dc5
+            config:
+              include:
+                - attestation_type.known_attestation_type
+                - slsa_provenance_available.attestation_predicate_type_accepted
+                - slsa_build_build_service.slsa_builder_id_found
+                - slsa_build_build_service.slsa_builder_id_accepted
+                - slsa_build_scripted_build.build_script_used
+                - slsa_build_scripted_build.build_task_image_results_found
+                - slsa_build_scripted_build.subject_build_task_matches
+      # who signs: Tekton Chains' service account, through the cluster's Fulcio
+      certificateIdentity: https://kubernetes.io/namespaces/openshift-pipelines/serviceaccounts/tekton-chains-controller
+      certificateOidcIssuer: https://kubernetes.default.svc
+      # the cluster's Trusted Artifact Signer: ec comes from its CLI server, keys from its TUF
+      rhtasNamespace: trusted-artifact-signer

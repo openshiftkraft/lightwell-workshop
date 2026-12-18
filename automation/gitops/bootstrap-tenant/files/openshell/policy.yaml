@@ -1,0 +1,37 @@
+# The remediation agent's sandbox (adapt-plan), per tenant: what it may read and write, and the
+# only places it may reach besides its providers' endpoints (GitLab, the model, TPA: their profiles).
+# Everything else is denied and logged, and proposed as a rule a person approves in the dashboard;
+# a run blocked on one is then resumed (EagleEye: Resume).
+version: 1
+filesystem_policy:
+  include_workdir: true            # /sandbox: the clone, the plan, the build
+  read_only: [/usr, /lib, /bin, /sbin, /etc, /app, /proc, /dev/urandom, /var/log]
+  read_write: [/tmp, /dev/null]
+landlock:
+  compatibility: hard_requirement  # no Landlock, no sandbox
+network_policies:
+  # the tenant's Maven mirror (its pipeline's MAVEN_MIRROR): the build's and tests' dependencies,
+  # read-only, for Maven only. In the policy, not left to a proposal: a proposed rule is plain TCP,
+  # which the sandbox refuses for an in-cluster address (policy_dns_no_valid_address)
+  maven_mirror:
+    name: maven-mirror
+    endpoints:
+      - host: ${MAVEN_HOST}
+        port: ${MAVEN_PORT}
+        protocol: rest
+        enforcement: ${ENFORCEMENT}
+        access: read-only
+    binaries: [{path: /usr/lib/jvm/java-17-openjdk/bin/java}]
+  # no npm rule: OpenCode looks packages up on registry.npmjs.org when it starts; the sandbox blocks
+  # it, OpenCode goes on without them, and the agent proposes the rule to a person (shown in the demo)
+  # the lab's telemetry collector (its pipeline's TELEMETRY): the agent's traces
+  telemetry:
+    name: telemetry
+    endpoints:
+      - host: ${TELEMETRY_HOST}
+        port: ${TELEMETRY_PORT}
+        protocol: rest
+        enforcement: ${ENFORCEMENT}
+        rules:
+          - allow: {method: POST, path: /v1/**}
+    binaries: [{path: /usr/local/bin/opencode}]

@@ -7,11 +7,11 @@ include::partial$lab-access.adoc[]
 
 Module 2 ended with a deliberate limitation: Renovate found one dependency in one repository and asked you to merge it. That works until Lightwell publishes a rebuild that several applications depend on, and someone still has to know which repositories are affected.
 
-This module walks through that event on your OpenShift cluster. Publishing a `.rhlw` artifact starts one Tekton run, `lightwell-intake`. That run opens a Snow incident, asks Trusted Profile Analyzer which applications contain the component, and reads each application's `.lightwell/policy.json`. For every application the platform owns, it opens a merge request that bumps the dependency version. `build-pull-request` tests that change. You merge it. `build-push-to-main` builds the image, and the incident closes when Argo CD is healthy.
+This module walks through that event on your OpenShift cluster. Publishing a `.rhlw` artifact starts one Tekton run, `lightwell-intake`. That run opens a Snow incident, asks Trusted Profile Analyzer which applications contain the component, and reads each application's `.lightwell/policy.json`. For every application the platform owns, it opens a merge request that bumps the dependency version. `build-pull-request` tests that change. A low-risk request merges itself once that test passes; you merge a high-risk one. `build-push-to-main` builds the image, and the incident closes when Argo CD is healthy.
 
 You will remediate two applications:
 
-* `benefits-mgmt-app` — internal HR application, risk class `LOW`, approval `auto_approve`. The policy is recorded on the merge request. It does not merge the request.
+* `benefits-mgmt-app` — internal HR application, risk class `LOW`, approval `auto_approve`. GitLab merges its request once `build-pull-request` succeeds.
 * `wire-transfer-svc` — payment-critical and PCI-scoped, risk class `HIGH`, approval `needs_approval`. You merge a green `h2` bump, then run the org.json **adapt-plan** path when validation fails on purpose.
 
 `report-generator-app` stays on the Module 2 path. Its policy owner is `renovate`, so intake names it in a comment and does not create a merge request for it.
@@ -21,7 +21,7 @@ You will remediate two applications:
 Three ideas run through this module:
 
 * *Evidence before decision* — the pipeline fills in the validation table before GitLab enables Merge. You read measured results.
-* *The policy classifies the change* — `auto_approve` and `needs_approval` change the recommended action on the merge request. Neither value merges it.
+* *The policy classifies the change* — a `LOW` risk class lets GitLab merge a green request by itself; any other risk class waits for a person. Neither skips the validation.
 * *Verify the artifact, not the dashboard* — the SBOM contents are the fact. Vulnerability counts depend on what the scanner knows.
 
 [cols="1,2,2",options="header"]
@@ -95,7 +95,7 @@ flowchart TD
 
 == Two Applications, Two Policies
 
-Each application repository carries a `.lightwell/policy.json`. The `remediation_owner` value `ao` means this Tekton path. The `approval` value is recorded on the merge request and does not merge it. A failed `build-pull-request` keeps the Merge button disabled either way.
+Each application repository carries a `.lightwell/policy.json`. The `remediation_owner` value `ao` means this Tekton path. The `riskClass` value decides who merges: GitLab, once the pipeline succeeds, for `LOW`; a person otherwise. A failed `build-pull-request` keeps the request unmerged either way.
 
 [cols="2,1,1,3",options="header"]
 |===
@@ -193,7 +193,7 @@ Snow is the ITSM stand-in for this lab.
 The intake opens a merge request. The title starts with `[Lightwell]` and names the dependency.
 
 . In GitLab, open `acme-{guid}/benefits-mgmt-app` → *Merge requests*.
-. Open the request. The description records the old and new versions and the risk class from `.lightwell/policy.json`. `auto_approve` is in that row. It is not an instruction to merge.
+. Open the request. The description records the old and new versions and the risk class from `.lightwell/policy.json`, and says that GitLab merges the request once the pipeline succeeds (risk class `LOW`).
 . Open *Changes*. The diff is the `pom.xml` version bump. The platform does not edit application source.
 
 == Watch the Validation Checks
@@ -253,15 +253,13 @@ image::m3-mr-validation-filled.png["The validation table after build-pull-reques
 
 A row that is pending, warning, or failed keeps the pipeline red. GitLab will not enable Merge.
 
-== Merge the Low-Risk Request
+== The Low-Risk Request Merges Itself
 
-The table is green and the policy says `auto_approve`. The request is still open. Merge it yourself.
+Renovate opened this request with auto-merge set, because the policy's risk class is `LOW`. GitLab merges it as soon as `build-pull-request` succeeds. You do not click *Merge*.
 
-. Scroll to the bottom of the merge request and click *Merge*.
-+
-image::m3-hr-merge-button.png["The Merge button at the bottom of the merge request",link=_images/m3-hr-merge-button.png,window=_images]
+. Refresh the merge request once the table is green. It shows *Merged*, by `renovate-bot`.
 
-If the button is disabled, the pipeline has not succeeded or a measured row is not passed. Read the table. It names the check that is holding the button.
+If it stays open, the pipeline has not succeeded or a measured row is not passed. Read the table. It names the check that is holding the merge. A red pipeline is never merged automatically.
 
 == Build and Deploy
 
@@ -436,7 +434,7 @@ The incident closes when the application is running, not when the merge request 
 . You published a remediated artifact and Nexus raised `component CREATED`.
 . `lightwell-intake` opened a Snow parent, queried TPA, read `.lightwell/policy.json`, and opened a merge request for each platform-owned application.
 . `build-pull-request` tested the change, skipped `adapt` when the regression scan found no difference, and failed the run unless every measured row passed.
-. You merged `benefits-mgmt-app` and `wire-transfer-svc` yourself. `auto_approve` did not merge either request.
+. GitLab merged the `LOW` risk `benefits-mgmt-app` request once its pipeline succeeded. You merged the `HIGH` risk `wire-transfer-svc` request yourself.
 . On the red org.json path, remIQ opened a plan issue; `/approve-plan` (or Dev Spaces) adapted the same MR before merge.
 . `build-push-to-main` built, signed, promoted, and waited until Argo CD was Synced and Healthy.
 . The child incident resolved on that healthy rollout. The parent resolved when it had no open children.

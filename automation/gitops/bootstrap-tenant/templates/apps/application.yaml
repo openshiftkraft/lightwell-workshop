@@ -1,4 +1,6 @@
-{{- if .Values.apps.enabled }}
+{{- if and .Values.apps.enabled (not .Values.apps.promotion.enabled) }}
+# every app in PROD from acme-deployment's main (with apps.promotion: per app and environment,
+# promotion.yaml)
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
