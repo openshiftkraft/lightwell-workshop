@@ -127,5 +127,58 @@ spec:
 
               cd /tmp
               rm -rf "${WORK}"
+              {{- if .Values.apps.promotion.enabled }}
+
+              # QA and PROD start from the seeded tags. promotion-setup rendered
+              # environment/<app>/{qa,prod} (wave 3) before the first builds, with
+              # the chart's placeholder tag (latest), which is not in Nexus; the
+              # seeded tags would otherwise be a PROD promotion waiting for a person
+              # (autoMerge false) while PROD cannot pull its image. An app whose
+              # PROD still runs a tag that is not a commit SHA is rendered again to
+              # its live branches, then its proposals (the same render: nothing to
+              # promote). Every later change goes through promotion as before.
+              echo "=== First QA and PROD renders with the seeded tags ==="
+              render() {
+                local RUN S
+                RUN=$(oc create -n "${BUILD_NS}" -o name -f - <<EOF
+              apiVersion: tekton.dev/v1
+              kind: PipelineRun
+              metadata: {generateName: hydrate-deployment-seed-, namespace: ${BUILD_NS}}
+              spec:
+                pipelineRef: {name: hydrate-deployment}
+                taskRunTemplate: {serviceAccountName: pipeline}
+                params:
+                  - {name: target, value: "$1"}
+                  - {name: apps, value: "$2"}
+              EOF
+                )
+                echo "  render ($1): ${RUN}"
+                for i in $(seq 1 120); do
+                  S=$(oc get "${RUN}" -n "${BUILD_NS}" -o jsonpath='{.status.conditions[0].status}' 2>/dev/null || true)
+                  [ "${S}" = "True" ] && return 0
+                  [ "${S}" = "False" ] && { echo "${RUN} failed"; exit 1; }
+                  sleep 5
+                done
+                echo "${RUN} not finished after 10 min"; exit 1
+              }
+              STALE=""
+              while IFS='=' read -r APP_NAME TAG; do
+                [ -z "${APP_NAME}" ] && continue
+                LIVE_ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "environment/${APP_NAME}/prod")
+                RUNNING=$(curl -sk -H "PRIVATE-TOKEN: ${ROOT_TOKEN}" \
+                  "${GITLAB_HOST}/api/v4/projects/${DEPLOY_ENC}/repository/files/release.json/raw?ref=${LIVE_ENC}" \
+                  | python3 -c "import json,sys; print(list(json.load(sys.stdin)['images'].values())[0].rsplit(':', 1)[1])" 2>/dev/null || true)
+                if ! echo "${RUNNING}" | grep -Eq '^[0-9a-f]{40}$'; then
+                  echo "  ${APP_NAME}: PROD runs '${RUNNING}'"
+                  STALE="${STALE} ${APP_NAME}"
+                fi
+              done <<< "$(printf "${APP_TAGS}")"
+              if [ -n "${STALE}" ]; then
+                render live "${STALE# }"
+                render next "${STALE# }"
+              else
+                echo "  every PROD already runs a commit SHA"
+              fi
+              {{- end }}
               echo "=== Tag seeding complete ==="
 {{- end }}
