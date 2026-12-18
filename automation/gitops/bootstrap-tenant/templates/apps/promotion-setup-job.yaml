@@ -37,6 +37,10 @@ rules:
   - apiGroups: [promoter.argoproj.io]
     resources: [gitrepositories]
     verbs: [get, create, patch]
+  # seed-app-tags: Conforma's verdict on PROD's first promotion
+  - apiGroups: [promoter.argoproj.io]
+    resources: [commitstatuses]
+    verbs: [get]
   - apiGroups: [tekton.dev]
     resources: [pipelineruns]
     verbs: [get, create]

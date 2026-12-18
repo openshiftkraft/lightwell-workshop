@@ -60,31 +60,37 @@ spec:
 
               ROOT_TOKEN=$(oc get secret root-user-personal-token -n "${GITLAB_NS}" -o jsonpath='{.data.token}' | base64 -d)
 
-              echo "=== Waiting for initial pipeline builds to complete ==="
               BUILD_NS="build-${GUID}"
-              for i in $(seq 1 60); do
-                PR_LIST=$(oc get pipelineruns -n "${BUILD_NS}" --no-headers 2>/dev/null || true)
-                RUNNING=$(echo "${PR_LIST}" | grep -c "Running" || true)
-                TOTAL=$(echo "${PR_LIST}" | grep -c . || true)
-                SUCCEEDED=$(echo "${PR_LIST}" | grep -c "True" || true)
-                echo "  Attempt ${i}/60: ${SUCCEEDED}/${TOTAL} succeeded, ${RUNNING} running"
-                if [ "${RUNNING}" -eq 0 ] && [ "${TOTAL}" -gt 0 ] && [ "${SUCCEEDED}" -gt 0 ]; then
-                  echo "  All builds complete"
-                  break
-                fi
-                sleep 15
-              done
-
-              echo "=== Reading latest commit SHAs from GitLab ==="
+              # Each app's tag is the commit its first push build (Pipelines as Code) built: the image in
+              # Nexus. Not the app repo's head when this Job starts: build-trigger-initial (same wave)
+              # pushes the commit that is built, possibly after this Job has read the head.
+              NEWEST_BUILT='
+              import json, sys
+              runs = [r for r in json.load(sys.stdin)["items"]
+                      if any(c.get("type") == "Succeeded" and c.get("status") == "True"
+                             for c in r.get("status", {}).get("conditions", []))]
+              runs.sort(key=lambda r: r["metadata"]["creationTimestamp"])
+              for r in runs[-1:]:
+                  for res in r["status"].get("results", []):
+                      if res["name"] == "IMAGE_URL":
+                          print(res["value"].rsplit(":", 1)[1])
+              '
+              echo "=== Waiting for each app's first build ==="
               APP_TAGS=""
               for APP_NAME in {{- range .Values.gitlab.appSeeds }} "{{ .name }}"{{- end }}; do
-                PROJECT_ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "${GROUP}/${APP_NAME}")
-                SHA=$(curl -sk -H "PRIVATE-TOKEN: ${ROOT_TOKEN}" \
-                  "${GITLAB_HOST}/api/v4/projects/${PROJECT_ENC}/repository/branches/${DEFAULT_BRANCH}" \
-                  | python3 -c "import json,sys; print(json.load(sys.stdin)['commit']['id'])" 2>/dev/null || true)
-                if [ -n "${SHA}" ]; then
-                  echo "  ${APP_NAME}: ${SHA}"
-                  APP_TAGS="${APP_TAGS}${APP_NAME}=${SHA}\n"
+                TAG=""
+                for i in $(seq 1 80); do
+                  TAG=$(oc get pipelineruns -n "${BUILD_NS}" -o json \
+                    -l "pipelinesascode.tekton.dev/event-type=push,pipelinesascode.tekton.dev/url-repository=${APP_NAME}" 2>/dev/null \
+                    | python3 -c "${NEWEST_BUILT}" 2>/dev/null || true)
+                  [ -n "${TAG}" ] && break
+                  sleep 15
+                done
+                if [ -n "${TAG}" ]; then
+                  echo "  ${APP_NAME}: ${TAG}"
+                  APP_TAGS="${APP_TAGS}${APP_NAME}=${TAG}\n"
+                else
+                  echo "  ${APP_NAME}: no successful build after 20 min, not seeded"
                 fi
               done
 
@@ -129,56 +135,72 @@ spec:
               rm -rf "${WORK}"
               {{- if .Values.apps.promotion.enabled }}
 
-              # QA and PROD start from the seeded tags. promotion-setup rendered
-              # environment/<app>/{qa,prod} (wave 3) before the first builds, with
-              # the chart's placeholder tag (latest), which is not in Nexus; the
-              # seeded tags would otherwise be a PROD promotion waiting for a person
-              # (autoMerge false) while PROD cannot pull its image. An app whose
-              # PROD still runs a tag that is not a commit SHA is rendered again to
-              # its live branches, then its proposals (the same render: nothing to
-              # promote). Every later change goes through promotion as before.
-              echo "=== First QA and PROD renders with the seeded tags ==="
-              render() {
-                local RUN S
-                RUN=$(oc create -n "${BUILD_NS}" -o name -f - <<EOF
-              apiVersion: tekton.dev/v1
-              kind: PipelineRun
-              metadata: {generateName: hydrate-deployment-seed-, namespace: ${BUILD_NS}}
-              spec:
-                pipelineRef: {name: hydrate-deployment}
-                taskRunTemplate: {serviceAccountName: pipeline}
-                params:
-                  - {name: target, value: "$1"}
-                  - {name: apps, value: "$2"}
-              EOF
-                )
-                echo "  render ($1): ${RUN}"
-                for i in $(seq 1 120); do
-                  S=$(oc get "${RUN}" -n "${BUILD_NS}" -o jsonpath='{.status.conditions[0].status}' 2>/dev/null || true)
-                  [ "${S}" = "True" ] && return 0
-                  [ "${S}" = "False" ] && { echo "${RUN} failed"; exit 1; }
-                  sleep 5
-                done
-                echo "${RUN} not finished after 10 min"; exit 1
-              }
-              STALE=""
-              while IFS='=' read -r APP_NAME TAG; do
-                [ -z "${APP_NAME}" ] && continue
-                LIVE_ENC=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=''))" "environment/${APP_NAME}/prod")
-                RUNNING=$(curl -sk -H "PRIVATE-TOKEN: ${ROOT_TOKEN}" \
-                  "${GITLAB_HOST}/api/v4/projects/${DEPLOY_ENC}/repository/files/release.json/raw?ref=${LIVE_ENC}" \
-                  | python3 -c "import json,sys; print(list(json.load(sys.stdin)['images'].values())[0].rsplit(':', 1)[1])" 2>/dev/null || true)
-                if ! echo "${RUNNING}" | grep -Eq '^[0-9a-f]{40}$'; then
-                  echo "  ${APP_NAME}: PROD runs '${RUNNING}'"
-                  STALE="${STALE} ${APP_NAME}"
-                fi
-              done <<< "$(printf "${APP_TAGS}")"
-              if [ -n "${STALE}" ]; then
-                render live "${STALE# }"
-                render next "${STALE# }"
-              else
-                echo "  every PROD already runs a commit SHA"
-              fi
+              # PROD's first promotion. promotion-setup rendered environment/<app>/{qa,prod} (wave 3)
+              # before the first builds, with the chart's placeholder tag (latest), which is not in Nexus.
+              # Each first build commits "promote <app> to <sha>" to main: QA merges its proposal itself,
+              # PROD (autoMerge false, ADR-106) waits for a person and cannot pull its image meanwhile.
+              # While an app's PROD still runs a tag that is not a commit SHA, its PROD promotion MR is
+              # merged here once it proposes the first build's image (and Conforma passed on it, when on),
+              # as a person would. Every later PROD promotion waits for a person.
+              echo "=== PROD's first promotion ==="
+              export GITLAB_HOST DEPLOY_ENC ROOT_TOKEN BUILD_NS APP_TAGS
+              python3 - <<'PY'
+              import json, os, re, ssl, subprocess, time, urllib.error, urllib.parse, urllib.request
+              CTX = ssl._create_unverified_context()  # the lab's GitLab route may use the cluster's own CA
+              API = os.environ["GITLAB_HOST"].rstrip("/") + "/api/v4/projects/" + os.environ["DEPLOY_ENC"]
+              CONFORMA = {{ if .Values.apps.promotion.conforma.enabled }}True{{ else }}False{{ end }}
+              q = lambda s: urllib.parse.quote(s, safe="")
+
+
+              def call(method, path):
+                  req = urllib.request.Request(API + path, method=method, headers={"PRIVATE-TOKEN": os.environ["ROOT_TOKEN"]})
+                  try:
+                      with urllib.request.urlopen(req, context=CTX, timeout=60) as r:
+                          return json.loads(r.read() or b"null")
+                  except urllib.error.HTTPError as e:
+                      if e.code != 404:
+                          print(f"  {method} {path.split('?')[0]}: {e.code}")
+                      return None
+
+
+              def image_tag(branch):
+                  rel = call("GET", f"/repository/files/release.json/raw?ref={q(branch)}") or {}
+                  images = list(rel.get("images", {}).values())
+                  return images[0].rsplit(":", 1)[1] if images else ""
+
+
+              def conforma_passed(app, sha):
+                  if not CONFORMA:
+                      return True
+                  out = subprocess.run(["oc", "get", "commitstatuses.promoter.argoproj.io", f"{app}-prod-conforma",
+                                        "-n", os.environ["BUILD_NS"], "-o", "json"], capture_output=True, text=True)
+                  spec = json.loads(out.stdout).get("spec", {}) if out.returncode == 0 else {}
+                  return spec.get("sha") == sha and spec.get("phase") == "success"
+
+
+              tags = dict(l.split("=", 1) for l in os.environ["APP_TAGS"].split("\\n") if "=" in l)
+              pending = {}
+              for app, tag in tags.items():
+                  running = image_tag(f"environment/{app}/prod")
+                  if re.fullmatch(r"[0-9a-f]{40}", running):
+                      print(f"  {app}: PROD already runs {running[:8]}")
+                  else:
+                      pending[app] = tag
+              deadline = time.time() + 20 * 60
+              while pending and time.time() < deadline:
+                  for app, tag in list(pending.items()):
+                      live = f"environment/{app}/prod"
+                      mrs = call("GET", f"/merge_requests?state=opened&source_branch={q(live + '-next')}&target_branch={q(live)}") or []
+                      for mr in mrs[:1]:
+                          if image_tag(live + "-next") == tag and conforma_passed(app, mr["sha"]):
+                              if call("PUT", f"/merge_requests/{mr['iid']}/merge?sha={mr['sha']}") is not None:
+                                  print(f"  {app}: merged !{mr['iid']}, PROD runs {tag[:8]}")
+                                  del pending[app]
+                  if pending:
+                      time.sleep(15)
+              for app, tag in pending.items():
+                  print(f"  {app}: no PROD promotion of {tag[:8]} ready after 20 min: merge it by hand")
+              PY
               {{- end }}
               echo "=== Tag seeding complete ==="
 {{- end }}
