@@ -41,6 +41,9 @@ spec:
             enabled: true
             path: /var/openshell/ocsf/gateway-ocsf.jsonl
           dataStorageSize: 5Gi
+        agentSandbox:
+          preflight:
+            enabled: false
 {{ include "app-of-apps.syncPolicy" . | indent 2 }}
 ---
 apiVersion: argoproj.io/v1alpha1
