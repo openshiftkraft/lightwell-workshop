@@ -139,12 +139,14 @@ spec:
               # before the first builds, with the chart's placeholder tag (latest), which is not in Nexus.
               # Each first build commits "promote <app> to <sha>" to main: QA merges its proposal itself,
               # PROD (autoMerge false, ADR-106) waits for a person and cannot pull its image meanwhile.
-              # While an app's PROD still runs a tag that is not a commit SHA, its PROD promotion MR is
-              # merged here once it proposes the first build's image (and Conforma passed on it, when on),
-              # as a person would. Every later PROD promotion waits for a person.
+              # While an app's PROD still runs a tag that is not a commit SHA, its proposal
+              # (environment/<app>/prod-next, hydrated from the build's promote commit) is merged here by
+              # an MR once it carries the first build's image and Conforma passed on it (when on), as a
+              # person would. The PromotionStrategies come later (wave 7): the promoter's own MR is used
+              # when there is one, else one is opened. Every later PROD promotion waits for a person.
               echo "=== PROD's first promotion ==="
               export GITLAB_HOST DEPLOY_ENC ROOT_TOKEN BUILD_NS APP_TAGS
-              python3 - <<'PY'
+              PYTHONUNBUFFERED=1 python3 - <<'PY'
               import json, os, re, ssl, subprocess, time, urllib.error, urllib.parse, urllib.request
               CTX = ssl._create_unverified_context()  # the lab's GitLab route may use the cluster's own CA
               API = os.environ["GITLAB_HOST"].rstrip("/") + "/api/v4/projects/" + os.environ["DEPLOY_ENC"]
@@ -152,15 +154,20 @@ spec:
               q = lambda s: urllib.parse.quote(s, safe="")
 
 
-              def call(method, path):
-                  req = urllib.request.Request(API + path, method=method, headers={"PRIVATE-TOKEN": os.environ["ROOT_TOKEN"]})
+              def call(method, path, body=None):
+                  req = urllib.request.Request(API + path, method=method,
+                                               data=json.dumps(body).encode() if body is not None else None,
+                                               headers={"PRIVATE-TOKEN": os.environ["ROOT_TOKEN"],
+                                                        "Content-Type": "application/json"})
                   try:
                       with urllib.request.urlopen(req, context=CTX, timeout=60) as r:
                           return json.loads(r.read() or b"null")
                   except urllib.error.HTTPError as e:
                       if e.code != 404:
                           print(f"  {method} {path.split('?')[0]}: {e.code}")
-                      return None
+                  except (urllib.error.URLError, OSError) as e:  # GitLab restarting: the next round retries
+                      print(f"  {method} {path.split('?')[0]}: {e}")
+                  return None
 
 
               def image_tag(branch):
@@ -190,12 +197,18 @@ spec:
               while pending and time.time() < deadline:
                   for app, tag in list(pending.items()):
                       live = f"environment/{app}/prod"
-                      mrs = call("GET", f"/merge_requests?state=opened&source_branch={q(live + '-next')}&target_branch={q(live)}") or []
-                      for mr in mrs[:1]:
-                          if image_tag(live + "-next") == tag and conforma_passed(app, mr["sha"]):
-                              if call("PUT", f"/merge_requests/{mr['iid']}/merge?sha={mr['sha']}") is not None:
-                                  print(f"  {app}: merged !{mr['iid']}, PROD runs {tag[:8]}")
-                                  del pending[app]
+                      nxt = live + "-next"
+                      head = ((call("GET", f"/repository/branches/{q(nxt)}") or {}).get("commit") or {}).get("id")
+                      if not head or image_tag(nxt) != tag or not conforma_passed(app, head):
+                          continue
+                      mrs = call("GET", f"/merge_requests?state=opened&source_branch={q(nxt)}&target_branch={q(live)}") or []
+                      mr = mrs[0] if mrs else call("POST", "/merge_requests", {
+                          "source_branch": nxt, "target_branch": live,
+                          "title": f"Promote {app} to PROD: first install ({tag[:8]})",
+                          "description": "The first build's image, Conforma passed. Merged by seed-app-tags at install."})
+                      if mr and call("PUT", f"/merge_requests/{mr['iid']}/merge?sha={head}") is not None:
+                          print(f"  {app}: merged !{mr['iid']}, PROD runs {tag[:8]}")
+                          del pending[app]
                   if pending:
                       time.sleep(15)
               for app, tag in pending.items():
